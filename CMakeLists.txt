@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.24)
+project(roadworks_client LANGUAGES C CXX)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+set(SWML_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../swml/sdk" CACHE PATH "The sdk folder of the SWML repository")
+add_subdirectory("${SWML_SDK_DIR}" swml_sdk)
+file(GLOB_RECURSE SOURCES src/*.cpp src/*.c)
+swml_add_mod(roadworks_client SOURCES ${SOURCES})
+target_include_directories(roadworks_client PRIVATE src)

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "settings": [
+    {"id": "enabled", "section": "minimap", "key": "enabled", "type": "bool", "default": true, "restart": false,
+     "description": "The round minimap shows while you play."},
+    {"id": "corner", "section": "minimap", "key": "corner", "type": "enum", "default": "Top right",
+     "choices": ["Top left", "Top right", "Bottom left", "Bottom right"], "restart": false,
+     "description": "The corner of the screen the minimap is in."},
+    {"id": "size", "section": "minimap", "key": "size", "type": "int", "min": 10, "max": 50, "default": 16, "restart": false,
+     "description": "How wide the minimap is, in percent of the screen's height. 10 to 50, default 16."},
+    {"id": "range", "section": "minimap", "key": "range", "type": "int", "min": 50, "max": 3000, "default": 200, "restart": false,
+     "description": "How far the minimap shows from you to its edge, in metres. 50 to 3000, default 200."},
+    {"id": "rotate", "section": "minimap", "key": "rotate", "type": "bool", "default": false, "restart": false,
+     "description": "On: the way you face is up and a red mark shows north. Off: north is up and the arrow turns."},
+    {"id": "opacity", "section": "minimap", "key": "opacity", "type": "int", "min": 20, "max": 100, "default": 80, "restart": false,
+     "description": "How solid the minimap is, in percent. 20 to 100, default 80."},
+    {"id": "margin", "section": "minimap", "key": "margin", "type": "number", "min": 0, "max": 20, "default": 1.5, "restart": false,
+     "description": "The gap between the minimap and the side of the screen, in percent of the screen's height. 0 to 20, default 1.5."},
+    {"id": "margin_y", "section": "minimap", "key": "margin_y", "type": "number", "min": 0, "max": 40, "default": 5, "restart": false,
+     "description": "The gap between the minimap and the top or bottom of the screen, in percent of the screen's height. 5 puts it right under the Roadworks bar along the top. 0 to 40, default 5."},
+    {"id": "hide_clock", "section": "hud", "key": "hide_clock", "type": "bool", "default": true, "restart": false,
+     "description": "On: the game's clock with the sunrise and sunset dial is gone from the screen. Off: it shows as in the game."},
+    {"id": "server_temperature", "section": "weather", "key": "server_temperature", "type": "bool", "default": true, "restart": false,
+     "description": "On: your game uses the season temperature the Roadworks server sets. Off: the game's own."}
+  ]
+}
