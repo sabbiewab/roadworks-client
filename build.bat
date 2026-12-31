@@ -35,13 +35,13 @@ set "OUT=build\mod\roadworks_client"
 if exist build\mod rmdir /s /q build\mod
 mkdir "%OUT%" || exit /b 1
 copy /y build\roadworks_client.dll "%OUT%\" >nul || exit /b 1
-for %%f in (mod.ini README.md settings.default.ini settings.schema.json) do copy /y "%%f" "%OUT%\" >nul || exit /b 1
+for %%f in (mod.ini README.md CHANGELOG.md settings.default.ini settings.schema.json) do copy /y "%%f" "%OUT%\" >nul || exit /b 1
 if exist LICENSE copy /y LICENSE "%OUT%\" >nul
 powershell -NoProfile -Command "Compress-Archive -Force -Path 'build\mod\roadworks_client' -DestinationPath 'roadworks_client.zip'" || exit /b 1
 set "BETA=build\mod\roadworks_client_beta"
 mkdir "%BETA%" || exit /b 1
 copy /y build\roadworks_client_beta.dll "%BETA%\" >nul || exit /b 1
-for %%f in (README.md settings.default.ini settings.schema.json) do copy /y "%%f" "%BETA%\" >nul || exit /b 1
+for %%f in (README.md CHANGELOG.md settings.default.ini settings.schema.json) do copy /y "%%f" "%BETA%\" >nul || exit /b 1
 copy /y beta\mod.ini "%BETA%\" >nul || exit /b 1
 if exist LICENSE copy /y LICENSE "%BETA%\" >nul
 powershell -NoProfile -Command "Compress-Archive -Force -Path 'build\mod\roadworks_client_beta' -DestinationPath 'roadworks_client_beta.zip'" || exit /b 1
