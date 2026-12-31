@@ -1,14 +1,21 @@
+#include "icons.h"
 #include "minimap.h"
+#include "route.h"
 #include "swml_v4.h"
 
 #include <atomic>
 #include <cstdarg>
 #include <cstddef>
 #include <cwchar>
+#include <memory>
 
 namespace {
 
-const char kVersion[] = "Roadworks Client 0.3.3";
+#ifdef ROADWORKS_CLIENT_BETA
+const char kVersion[] = "Roadworks Client Beta 0.4.9";
+#else
+const char kVersion[] = "Roadworks Client 0.4.9";
+#endif
 
 const swml_api* g_api = nullptr;
 swml_mod* g_mod = nullptr;
@@ -40,10 +47,13 @@ struct Settings {
     double size = 16;
     double range = 200;
     bool rotate = false;
+    bool speed_zoom = true;
+    bool map_routes = true;
     double opacity = 80;
     double margin = 1.5;
     double margin_y = 5;
     bool hide_clock = true;
+    bool items = true;
     bool server_temperature = true;
 };
 
@@ -102,10 +112,13 @@ Settings read_settings()
     s.size = setting_number(L"minimap", L"size", d.size, 10, 50);
     s.range = setting_number(L"minimap", L"range", d.range, 50, 3000);
     s.rotate = setting_bool(L"minimap", L"rotate", d.rotate);
+    s.speed_zoom = setting_bool(L"minimap", L"speed_zoom", d.speed_zoom);
+    s.map_routes = setting_bool(L"minimap", L"map_routes", d.map_routes);
     s.opacity = setting_number(L"minimap", L"opacity", d.opacity, 20, 100);
     s.margin = setting_number(L"minimap", L"margin", d.margin, 0, 20);
     s.margin_y = setting_number(L"minimap", L"margin_y", d.margin_y, 0, 40);
     s.hide_clock = setting_bool(L"hud", L"hide_clock", d.hide_clock);
+    s.items = setting_bool(L"items", L"roadworks_items", d.items);
     s.server_temperature = setting_bool(L"weather", L"server_temperature", d.server_temperature);
     return s;
 }
@@ -113,7 +126,10 @@ Settings read_settings()
 struct Player {
     bool valid = false;
     bool map_open = false;
-    double x = 0, z = 0, heading = 0;
+    bool photo = false;
+    double x = 0, y = 0, z = 0, heading = 0;
+    double speed = 0;
+    double map_view[16] = {};
     ULONGLONG seen_ms = 0;
 };
 
@@ -123,6 +139,17 @@ Player g_player;
 std::vector<minimap::Vertex> g_map;
 unsigned g_map_version = 0;
 std::atomic<bool> g_hide_clock{true};
+std::atomic<bool> g_items{true};
+std::atomic<ULONGLONG> g_core_seen_ms{0};
+std::atomic<int> g_core_forced{-1};
+
+bool on_roadworks()
+{
+    int forced = g_core_forced.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced != 0;
+    ULONGLONG at = g_core_seen_ms.load(std::memory_order_relaxed);
+    return at && GetTickCount64() - at < 60000;
+}
 std::atomic<bool> g_server_temperature{true};
 
 struct Pattern {
@@ -220,6 +247,10 @@ const uint8_t* call_after(const uint8_t* from, const uint8_t* to, const uint8_t*
 
 unsigned long long game_offset(const uint8_t* at) { return static_cast<unsigned long long>(at - reinterpret_cast<const uint8_t*>(g_api->game_base())); }
 
+namespace item_names {
+void tick();
+}
+
 namespace map_state {
 
 const char kUpdatePattern[] =
@@ -233,10 +264,16 @@ const char kUpdatePattern[] =
 
 constexpr size_t kMapClosed = 0x4F8;
 constexpr size_t kPlayerMatrix = 0x530;
+constexpr size_t kMapView = 0x7A0;
 constexpr size_t kCameraMatrix = 0x8;
+const char kUpdateCall[] = "48 8D 8F ?? ?? ?? ?? 48 8D 87 ?? ?? ?? ?? 48 89 44 24 20 4D 8B CD 4D 8B C7 49 8B D6 E8";
+const char kPhotoSync[] = "45 0F B6 96 ?? ?? ?? ?? 45 38 51 50 74 05 41 C6 41 51 01 45 88 51 50";
+size_t g_photo = 0;
 
 using UpdateFn = void (*)(void*, void*, void*, void*, void*);
 UpdateFn g_original = nullptr;
+double g_speed_x = 0, g_speed_z = 0;
+ULONGLONG g_speed_ms = 0;
 
 bool sound(const double* m)
 {
@@ -253,9 +290,11 @@ bool sound(const double* m)
 
 void capture(const uint8_t* state, const uint8_t* camera)
 {
-    double m[16], look[16];
+    double m[16], look[16], map_view[16];
     memcpy(m, state + kPlayerMatrix, sizeof(m));
+    memcpy(map_view, state + kMapView, sizeof(map_view));
     bool closed = state[kMapClosed] != 0;
+    bool photo = g_photo && state[g_photo] == 1;
     bool ok = sound(m);
     bool have_look = false;
     if (camera) {
@@ -267,9 +306,21 @@ void capture(const uint8_t* state, const uint8_t* camera)
     g_player.seen_ms = GetTickCount64();
     g_player.valid = ok;
     g_player.map_open = !closed;
+    g_player.photo = photo;
+    memcpy(g_player.map_view, map_view, sizeof(map_view));
     if (!ok) return;
     g_player.x = m[12];
+    g_player.y = m[13];
     g_player.z = m[14];
+    ULONGLONG now = g_player.seen_ms;
+    if (g_speed_ms == 0 || now - g_speed_ms > 2000) {
+        g_speed_x = m[12], g_speed_z = m[14], g_speed_ms = now;
+        g_player.speed = 0;
+    } else if (now - g_speed_ms >= 200) {
+        double v = std::hypot(m[12] - g_speed_x, m[14] - g_speed_z) * 1000.0 / static_cast<double>(now - g_speed_ms);
+        if (v < 400.0) g_player.speed = v;
+        g_speed_x = m[12], g_speed_z = m[14], g_speed_ms = now;
+    }
     bool untouched = m[0] == 1.0 && m[5] == 1.0 && m[10] == 1.0;
     if (!untouched && m[8] * m[8] + m[10] * m[10] > 0.04) g_player.heading = std::atan2(m[8], m[10]);
     else if (untouched && have_look) g_player.heading = std::atan2(look[8], look[10]);
@@ -279,6 +330,7 @@ void hook(void* state, void* a, void* b, void* c, void* camera)
 {
     g_original(state, a, b, c, camera);
     if (state) capture(static_cast<const uint8_t*>(state), static_cast<const uint8_t*>(camera));
+    item_names::tick();
 }
 
 bool setup(const uint8_t* begin, const uint8_t* end)
@@ -294,7 +346,89 @@ bool setup(const uint8_t* begin, const uint8_t* end)
         return false;
     }
     slog("minimap: the game's map code is at game+0x%llx", game_offset(target));
+    uint32_t holder = 0, flag = 0;
+    int calls = 0;
+    for (const uint8_t* at : find_all(begin, end, kUpdateCall)) {
+        int32_t rel = 0;
+        memcpy(&rel, at + 29, sizeof(rel));
+        if (at + 33 + rel != target) continue;
+        memcpy(&holder, at + 3, sizeof(holder));
+        ++calls;
+    }
+    const uint8_t* sync = find_once(begin, end, kPhotoSync);
+    if (sync) memcpy(&flag, sync + 4, sizeof(flag));
+    if (calls == 1 && sync && flag > holder && flag - holder < 0x4000) {
+        g_photo = flag - holder;
+        slog("minimap: hidden in photo mode (the game's photo mode mark is at +0x%zx)", g_photo);
+    } else {
+        slog("minimap: the game's photo mode mark wasn't found, so the minimap stays in photo mode");
+    }
     return true;
+}
+
+}
+
+namespace hello {
+
+#ifdef ROADWORKS_CLIENT_BETA
+const char kTopic[] = "roadworks_client_beta.hello";
+const char kResult[] = "roadworks_client_beta.net.result";
+#else
+const char kTopic[] = "roadworks_client.hello";
+const char kResult[] = "roadworks_client.net.result";
+#endif
+const uint8_t kFormat = 1;
+const uint8_t kDrawsMapRoutes = 1;
+const ULONGLONG kAgainMs = 30000;
+const ULONGLONG kRetryMs = 3000;
+
+swml_peer g_told{};
+uint8_t g_told_flags = 0xFF;
+ULONGLONG g_told_ms = 0;
+swml_handle g_operation = 0;
+swml_handle g_handle = 0;
+int g_said = 0;
+
+void tell(const swml_peer& peer)
+{
+    g_core_seen_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    if (!g_v2 || !g_v2->network_send) return;
+    bool map_routes = true;
+    {
+        Lock lock(g_lock);
+        map_routes = g_settings.map_routes;
+    }
+    uint8_t flags = map_routes ? kDrawsMapRoutes : 0;
+    ULONGLONG now = GetTickCount64();
+    if (memcmp(&peer, &g_told, sizeof(peer)) == 0 && flags == g_told_flags && now - g_told_ms < kAgainMs) return;
+    uint8_t payload[2] = {kFormat, flags};
+    swml_handle operation = 0;
+    if (g_v2->network_send(g_mod, &peer, kTopic, payload, sizeof(payload), &operation) != SWML_OK) return;
+    g_told = peer;
+    g_told_flags = flags;
+    g_told_ms = now;
+    g_operation = operation;
+}
+
+void on_result(const swml_event* event, void*)
+{
+    if (!event || !event->data || event->data_size < sizeof(swml_network_result)) return;
+    auto result = static_cast<const swml_network_result*>(event->data);
+    if (result->operation != g_operation) return;
+    if (result->result == SWML_OK) {
+        if (g_said != 1) slog("hello: the server was told that this game draws the way to a job on the big map itself");
+        g_said = 1;
+        return;
+    }
+    if (g_said != 2) slog("hello: the message to the server could not be sent (%d), trying again", result->result);
+    g_said = 2;
+    ULONGLONG now = GetTickCount64();
+    g_told_ms = now > kAgainMs - kRetryMs ? now - (kAgainMs - kRetryMs) : 0;
+}
+
+void setup()
+{
+    if (g_v2) g_v2->subscribe(g_mod, kResult, &on_result, nullptr, &g_handle);
 }
 
 }
@@ -374,6 +508,7 @@ void on_message(const swml_event* event, void*)
     float value = 0;
     memcpy(&value, message->data, sizeof(value));
     if (!std::isfinite(value) || value < -3.0f || value > 3.0f) return;
+    hello::tell(message->peer);
     uint32_t bits = 0;
     memcpy(&bits, &value, sizeof(bits));
     g_bits.store(bits, std::memory_order_relaxed);
@@ -459,6 +594,7 @@ void on_message(const swml_event* event, void*)
         marks[i].g = at[9];
         marks[i].b = at[10];
     }
+    hello::tell(message->peer);
     {
         Lock lock(g_marks_lock);
         for (size_t i = 0; i < count; ++i) g_marks[i] = marks[i];
@@ -484,132 +620,6 @@ bool setup()
         slog("waypoints: could not listen for %s (%d)", kTopic, r);
         return false;
     }
-    return true;
-}
-
-}
-
-namespace clock_panel {
-
-const char kHudClass[] = "c_ui_element_hud_interface";
-const char kPanelClass[] = "c_ui_element_time_date_panel";
-const float kAway = 100.0f;
-
-swml_handle g_watch = 0;
-swml_ui_handle g_root = 0, g_panel = 0;
-bool g_hidden = false, g_said = false, g_can_move = false, g_moved = false, g_said_move = false;
-swml_ui_rect g_home{};
-unsigned g_wait = 0;
-
-void forget()
-{
-    g_panel = 0;
-    g_hidden = false;
-    g_moved = false;
-    g_wait = 0;
-}
-
-void move_away()
-{
-    if (!g_can_move) return;
-    swml_ui_info info{};
-    info.size = sizeof(info);
-    if (g_v3->ui_inspect(g_mod, g_panel, &info) != SWML_OK) return;
-    const swml_ui_rect& r = info.rect;
-    if (!std::isfinite(r.x) || !std::isfinite(r.y) || !std::isfinite(r.width) || !std::isfinite(r.height)) return;
-    if (!g_moved) g_home = r;
-    else if (std::fabs(r.x - (g_home.x + kAway)) < 1.0f) return;
-    swml_ui_rect away = g_home;
-    away.x += kAway;
-    swml_result moved = g_v3->ui_set_rect(g_mod, g_panel, &away);
-    if (moved == SWML_OK) g_moved = true;
-    else if (!g_said_move) {
-        g_said_move = true;
-        slog("clock: the game's time panel can't be moved off the screen (%s)", g_v3->result_name ? g_v3->result_name(moved) : "?");
-    }
-}
-
-void move_home()
-{
-    if (!g_moved) return;
-    g_v3->ui_set_rect(g_mod, g_panel, &g_home);
-    g_moved = false;
-}
-
-void apply()
-{
-    bool want = g_hide_clock.load(std::memory_order_relaxed);
-    if (!want && !g_hidden) return;
-    if (!g_panel) {
-        if (g_wait > 0) {
-            --g_wait;
-            return;
-        }
-        if (g_v3->ui_find_class(g_mod, g_root, kPanelClass, 0, &g_panel) != SWML_OK || !g_panel) {
-            g_panel = 0;
-            g_wait = 120;
-            return;
-        }
-    }
-    swml_result r = g_v3->ui_set_visible(g_mod, g_panel, want ? 0 : 1);
-    if (r != SWML_OK) {
-        if (!g_said) {
-            g_said = true;
-            slog("clock: the game's time panel can't be hidden (%s)", g_v3->result_name ? g_v3->result_name(r) : "?");
-        }
-        forget();
-        g_wait = 120;
-        return;
-    }
-    if (want) move_away();
-    else move_home();
-    g_hidden = want;
-}
-
-void on_ui(const swml_ui_event* event, void*)
-{
-    switch (event->kind) {
-    case SWML_UI_MOUNT:
-        g_root = event->root;
-        forget();
-        apply();
-        break;
-    case SWML_UI_UPDATE:
-        if (event->root != g_root) {
-            g_root = event->root;
-            forget();
-        }
-        apply();
-        break;
-    case SWML_UI_UNMOUNT:
-        if (event->root == g_root) {
-            g_root = 0;
-            forget();
-        }
-        break;
-    default:
-        break;
-    }
-}
-
-bool setup()
-{
-    if (!g_v3) {
-        slog("clock: this SWML has no native UI");
-        return false;
-    }
-    swml_result r = g_v3->ui_enable(g_mod);
-    if (r != SWML_OK) {
-        slog("clock: native UI is off (%s)", g_v3->result_name ? g_v3->result_name(r) : "?");
-        return false;
-    }
-    r = g_v3->ui_watch(g_mod, kHudClass, &on_ui, nullptr, &g_watch);
-    if (r != SWML_OK) {
-        slog("clock: could not watch the HUD (%s)", g_v3->result_name ? g_v3->result_name(r) : "?");
-        return false;
-    }
-    g_can_move = g_v3->size >= offsetof(swml_api_v3, ui_set_rect) + sizeof(void*) && g_v3->ui_inspect && g_v3->ui_set_rect;
-    if (!g_can_move) slog("clock: this SWML can't move the game's time panel, so it may flicker");
     return true;
 }
 
@@ -724,6 +734,293 @@ const char* class_of(const void* object)
     if (name < g_data_b || name >= g_data_e) return nullptr;
     if (!memchr(name, 0, std::min<size_t>(static_cast<size_t>(g_data_e - name), 256))) return nullptr;
     return reinterpret_cast<const char*>(name);
+}
+
+}
+
+namespace item_names {
+
+struct Text {
+    const char* key;
+    char* data;
+    uint32_t size;
+    uint32_t room;
+};
+
+struct Swap {
+    const char* from;
+    const char* to;
+    const uint8_t* key = nullptr;
+    Text* text = nullptr;
+    std::string kept;
+    bool swapped = false;
+};
+
+Swap g_swaps[] = {
+    {"C-4 Explosive", "Traffic Cone"},
+    {"Dog Whistle", "Knife"},
+    {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife"},
+    {"Uranium Ingot", "Wheat"},
+};
+bool g_ready = false;
+ULONGLONG g_tick_ms = 0;
+int g_said = 0;
+
+const uint8_t* find_text(const char* text)
+{
+    size_t n = strlen(text) + 1;
+    const uint8_t *b = game_rtti::g_rdata_b, *e = game_rtti::g_rdata_e;
+    if (!b || static_cast<size_t>(e - b) < n + 1) return nullptr;
+    const uint8_t* found = nullptr;
+    const uint8_t* last = e - n;
+    for (const uint8_t* at = b + 1; at <= last; ++at) {
+        at = static_cast<const uint8_t*>(memchr(at, text[0], static_cast<size_t>(last - at) + 1));
+        if (!at) break;
+        if (at[-1] != 0 || memcmp(at, text, n) != 0) continue;
+        if (found) return nullptr;
+        found = at;
+    }
+    return found;
+}
+
+const uint8_t* table_of(const uint8_t* getter)
+{
+    const uint8_t *b = game_rtti::g_text_b, *e = game_rtti::g_text_e;
+    if (getter < b || getter + 0x180 > e) return nullptr;
+    for (const uint8_t* at = getter; at < getter + 0x170; ++at) {
+        if (at[0] != 0x48 || at[1] != 0x8D || at[2] != 0x05 || at[7] != 0x48 || at[8] != 0x83 || at[9] != 0xC4 || at[11] != 0x5B || at[12] != 0xC3) continue;
+        int32_t rel = 0;
+        memcpy(&rel, at + 3, 4);
+        return at + 7 + rel;
+    }
+    return nullptr;
+}
+
+void setup()
+{
+    if (!game_rtti::setup(g_api->game_base())) return;
+    int keys = 0;
+    for (Swap& s : g_swaps) {
+        s.key = find_text(s.from);
+        if (s.key) ++keys;
+    }
+    const uint8_t *b = game_rtti::g_text_b, *e = game_rtti::g_text_e;
+    int found = 0;
+    for (const uint8_t* at = b + 5; keys && at + 20 < e; ++at) {
+        at = static_cast<const uint8_t*>(memchr(at, 0x4C, static_cast<size_t>(e - 20 - at)));
+        if (!at) break;
+        if (at[1] != 0x8D || at[2] != 0x05 || at[7] != 0xBA || at[12] != 0x48 || at[13] != 0x8B || at[14] != 0xC8 || at[15] != 0xE8 || at[-5] != 0xE8) continue;
+        int32_t rel = 0, call = 0;
+        uint32_t id = 0;
+        memcpy(&rel, at + 3, 4);
+        memcpy(&id, at + 8, 4);
+        memcpy(&call, at - 4, 4);
+        const uint8_t* target = at + 7 + rel;
+        for (Swap& s : g_swaps) {
+            if (s.key != target || s.text || id > 0x10000) continue;
+            const uint8_t* table = table_of(at + call);
+            if (!table || table < game_rtti::g_data_b || table + (static_cast<size_t>(id) + 1) * sizeof(Text) > game_rtti::g_data_e) continue;
+            s.text = reinterpret_cast<Text*>(const_cast<uint8_t*>(table) + static_cast<size_t>(id) * sizeof(Text));
+            ++found;
+        }
+    }
+    g_ready = found > 0;
+    int all = static_cast<int>(sizeof(g_swaps) / sizeof(g_swaps[0]));
+    if (found == all) slog("names: the game's texts for the knife, wheat and the traffic cone are found");
+    else slog("names: %d of the game's %d texts for the knife, wheat and the traffic cone are found, the others stay as they are", found, all);
+}
+
+void apply(Swap& s, bool want)
+{
+    Text* t = s.text;
+    if (!t || t->key != reinterpret_cast<const char*>(s.key) || !t->data || t->size > 4096 || t->room < t->size) return;
+    size_t n = strlen(s.to);
+    bool ours = t->size == n && memcmp(t->data, s.to, n) == 0;
+    if (want) {
+        if (ours) return;
+        if (t->room < n + 1) return;
+        s.kept.assign(t->data, t->size);
+        memcpy(t->data, s.to, n + 1);
+        t->size = static_cast<uint32_t>(n);
+        s.swapped = true;
+        if (g_said != 1) slog("names: the knife, wheat and the traffic cone have their own names on this server");
+        g_said = 1;
+        return;
+    }
+    if (!s.swapped) return;
+    s.swapped = false;
+    if (!ours || t->room < s.kept.size() + 1) return;
+    memcpy(t->data, s.kept.c_str(), s.kept.size() + 1);
+    t->size = static_cast<uint32_t>(s.kept.size());
+    if (g_said != 2) slog("names: back to the game's own item names");
+    g_said = 2;
+}
+
+void tick()
+{
+    if (!g_ready) return;
+    ULONGLONG now = GetTickCount64();
+    if (now - g_tick_ms < 500) return;
+    g_tick_ms = now;
+    bool want = g_items.load(std::memory_order_relaxed) && on_roadworks();
+    for (Swap& s : g_swaps) apply(s, want);
+}
+
+}
+
+namespace item_icon {
+
+struct Item {
+    int32_t id;
+    int32_t state;
+    int32_t kind;
+};
+
+struct Name {
+    char* data;
+    uint32_t len;
+    uint32_t cap;
+};
+
+using SlotFn = void* (*)(void*, void*, uint32_t, const Item*);
+using IconFn = Name* (*)(Name*, uint32_t, uint32_t);
+
+const char kSlot[] =
+    "48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 B8 48 81 EC 08 01 00 00 0F 29 70 A8 0F 29 78 98 44 0F 29 40 88 44 0F 29 88 78 FF FF FF 44 0F 29 "
+    "90 68 FF FF FF 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 A8 4D 8B E9 41 8B F8 4C 8B FA";
+const char kIconCall[] = "44 8B C7 41 8B 55 00 48 8D 4C 24 28 E8";
+const char kIcon[] =
+    "48 89 5C 24 10 48 89 6C 24 18 48 89 4C 24 08 56 57 41 56 48 83 EC 30 41 8B D8 8B F2 48 8B F9 33 ED 89 6C 24 20 B9 04 00 00 00 65 48 8B 04 25 58 00 00 00";
+const int32_t kOreItem = 28;
+const int32_t kCrop = 11;
+const char kTile[] = "item_ap_ammo";
+
+SlotFn g_slot = nullptr;
+IconFn g_icon = nullptr;
+std::atomic<const Item*> g_item{nullptr};
+std::atomic<bool> g_said{false};
+
+void* slot_hook(void* bar, void* owner, uint32_t slot, const Item* item)
+{
+    g_item.store(item, std::memory_order_relaxed);
+    void* result = g_slot(bar, owner, slot, item);
+    g_item.store(nullptr, std::memory_order_relaxed);
+    return result;
+}
+
+Name* icon_hook(Name* out, uint32_t id, uint32_t slot)
+{
+    Name* name = g_icon(out, id, slot);
+    const Item* item = g_item.load(std::memory_order_relaxed);
+    if (!name || !item || static_cast<int32_t>(id) != kOreItem || item->id != kOreItem || item->kind != kCrop) return name;
+    if (!g_items.load(std::memory_order_relaxed) || !on_roadworks()) return name;
+    const uint32_t n = static_cast<uint32_t>(sizeof(kTile) - 1);
+    if (!name->data || name->cap < n + 1) return name;
+    memcpy(name->data, kTile, n + 1);
+    name->len = n;
+    if (!g_said.exchange(true)) slog("icons: wheat in your inventory shows its own icon");
+    return name;
+}
+
+void setup(const uint8_t* begin, const uint8_t* end)
+{
+    const uint8_t* slot = find_once(begin, end, kSlot);
+    const uint8_t* icon = slot ? call_after(slot, slot + 0x100, begin, end, kIconCall) : nullptr;
+    if (!slot || !icon || !starts_with(icon, end, kIcon)) {
+        slog("icons: the game's inventory code wasn't found, so wheat keeps the game's own icon in the inventory");
+        return;
+    }
+    if (!g_api->hook(g_mod, const_cast<uint8_t*>(icon), reinterpret_cast<void*>(&icon_hook), reinterpret_cast<void**>(&g_icon), "item icon") || !g_icon) {
+        slog("icons: the game's inventory code could not be reached, so wheat keeps the game's own icon in the inventory");
+        return;
+    }
+    if (!g_api->hook(g_mod, const_cast<uint8_t*>(slot), reinterpret_cast<void*>(&slot_hook), reinterpret_cast<void**>(&g_slot), "inventory slot") || !g_slot)
+        slog("icons: the game's inventory code could not be reached, so wheat keeps the game's own icon in the inventory");
+}
+
+}
+
+namespace clock_option {
+
+const char kStateType[] = ".?AUc_application_state_game@@";
+constexpr size_t kUpdateSlot = 6;
+const char kUpdateCode[] = "48 89 54 24 10 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 ?? 48 81 EC ?? ?? ?? ?? 0F 29 B4 24 ?? ?? ?? ?? 4D 8B E8";
+const char kHandOver[] = "4D 8B C5 49 8B D4 48 8B 8E ?? ?? ?? ?? E8";
+const char kHandlerTakes[] = "49 8B F8";
+const char kClockTest[] = "80 7F ?? 00 74 ?? 41 80 BD ?? ?? ?? ?? 00 74 ?? 41 80 BD ?? ?? ?? ?? 00 75 ?? B0 01 EB ?? 33 C0 88 41 1C";
+
+using UpdateFn = uintptr_t (*)(void*, void*, uint8_t*, void*);
+UpdateFn g_original = nullptr;
+size_t g_offset = 0;
+bool g_said_hide = false, g_said_show = false, g_said_odd = false;
+
+void apply(uint8_t* options)
+{
+    if (!options || !g_offset) return;
+    uint8_t now = options[g_offset];
+    if (now > 1) {
+        if (!g_said_odd) {
+            g_said_odd = true;
+            slog("clock: the game's Clock setting reads %u, so it is left alone", static_cast<unsigned>(now));
+        }
+        return;
+    }
+    uint8_t want = g_hide_clock.load(std::memory_order_relaxed) ? 0 : 1;
+    if (now == want) return;
+    options[g_offset] = want;
+    bool& said = want ? g_said_show : g_said_hide;
+    if (!said) {
+        said = true;
+        slog("clock: the game's own Clock setting is now %s", want ? "Show" : "Hide");
+    }
+}
+
+uintptr_t hook(void* state, void* ctx, uint8_t* options, void* spare)
+{
+    apply(options);
+    return g_original(state, ctx, options, spare);
+}
+
+bool setup(const uint8_t* end)
+{
+    if (!game_rtti::setup(g_api->game_base())) {
+        slog("clock: the game's type data wasn't found");
+        return false;
+    }
+    const uint8_t* table = game_rtti::vtable(kStateType);
+    if (!table) {
+        slog("clock: the game's state class wasn't found, so the clock stays as the game has it");
+        return false;
+    }
+    uintptr_t slot = 0;
+    memcpy(&slot, table + kUpdateSlot * 8, sizeof(slot));
+    const uint8_t* update = reinterpret_cast<const uint8_t*>(game_rtti::here(slot));
+    if (!game_rtti::in_code(update) || !starts_with(update, end, kUpdateCode)) {
+        slog("clock: the game's update code isn't the one this version knows, so the clock stays as the game has it");
+        return false;
+    }
+    size_t offset = 0;
+    for (const uint8_t* at : find_all(update, std::min(update + 0x1000, end), kHandOver)) {
+        int32_t rel = 0;
+        memcpy(&rel, at + 14, sizeof(rel));
+        const uint8_t* handler = at + 18 + rel;
+        if (!game_rtti::in_code(handler)) continue;
+        if (find_all(handler, std::min(handler + 0x60, end), kHandlerTakes).empty()) continue;
+        std::vector<const uint8_t*> tests = find_all(handler, std::min(handler + 0x3400, end), kClockTest);
+        if (tests.size() == 1) offset = tests[0][2];
+    }
+    if (offset == 0) {
+        slog("clock: the game's Clock setting wasn't found, so the clock stays as the game has it");
+        return false;
+    }
+    g_offset = offset;
+    if (!g_api->hook(g_mod, const_cast<uint8_t*>(update), reinterpret_cast<void*>(&hook), reinterpret_cast<void**>(&g_original), "game update") ||
+        !g_original) {
+        slog("clock: the hook on the game's update code failed");
+        return false;
+    }
+    slog("clock: using the game's own Clock setting (update at game+0x%llx, setting at +0x%zx)", game_offset(update), offset);
+    return true;
 }
 
 }
@@ -1317,6 +1614,135 @@ bool setup()
 
 }
 
+namespace players {
+
+const char kTopic[] = "roadworks_core.players";
+const ULONGLONG kFreshMs = 5000;
+const size_t kEach = 12, kMost = 64;
+
+swml_handle g_handle = 0;
+SRWLOCK g_blips_lock = SRWLOCK_INIT;
+std::vector<minimap::Blip> g_blips;
+ULONGLONG g_received_ms = 0;
+std::atomic<bool> g_said{false};
+
+void on_message(const swml_event* event, void*)
+{
+    if (!event || !event->data || event->data_size < offsetof(swml_network_message, data)) return;
+    auto message = static_cast<const swml_network_message*>(event->data);
+    if (message->data_size < 1 || message->data_size > SWML_NET_MAX_PAYLOAD) return;
+    if (offsetof(swml_network_message, data) + message->data_size > event->data_size) return;
+    size_t count = message->data[0];
+    if (count > kMost || message->data_size != 1 + count * kEach) return;
+    hello::tell(message->peer);
+    std::vector<minimap::Blip> blips(count);
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* at = message->data + 1 + i * kEach;
+        float x = 0, z = 0;
+        memcpy(&x, at, 4);
+        memcpy(&z, at + 4, 4);
+        if (!std::isfinite(x) || !std::isfinite(z) || std::fabs(x) > 1e6f || std::fabs(z) > 1e6f) return;
+        blips[i].x = x;
+        blips[i].z = z;
+        blips[i].r = at[8];
+        blips[i].g = at[9];
+        blips[i].b = at[10];
+        blips[i].party = (at[11] & 1) != 0;
+    }
+    {
+        Lock lock(g_blips_lock);
+        g_blips.swap(blips);
+        g_received_ms = GetTickCount64();
+    }
+    if (count > 0 && !g_said.exchange(true)) slog("players: the server sends where other players are");
+}
+
+void current(std::vector<minimap::Blip>& out)
+{
+    out.clear();
+    Lock lock(g_blips_lock);
+    if (g_blips.empty() || GetTickCount64() - g_received_ms > kFreshMs) return;
+    out = g_blips;
+}
+
+bool setup()
+{
+    if (!g_v2) return false;
+    swml_result r = g_v2->subscribe(g_mod, kTopic, &on_message, nullptr, &g_handle);
+    if (r != SWML_OK) {
+        slog("players: could not listen for %s (%d)", kTopic, r);
+        return false;
+    }
+    return true;
+}
+
+}
+
+namespace routes {
+
+struct Done {
+    minimap::Mark marks[minimap::kMaxMarks];
+    int count = 0;
+    double x = 0, z = 0;
+    unsigned version = 0;
+    bool any = false;
+};
+
+std::shared_ptr<const std::vector<minimap::Line>> g_lines;
+std::atomic<bool> g_said{false};
+std::atomic<bool> g_paused{false};
+
+void publish(std::shared_ptr<const std::vector<minimap::Line>> lines)
+{
+    Lock lock(g_lock);
+    g_lines = std::move(lines);
+}
+
+void update(route::Graph& graph, unsigned version, Done& done)
+{
+    Player p;
+    {
+        Lock lock(g_lock);
+        p = g_player;
+    }
+    minimap::Mark marks[minimap::kMaxMarks];
+    int count = waypoints::current(marks);
+    if (count == 0 || graph.size() == 0 || g_paused.load()) {
+        if (done.any) {
+            publish(nullptr);
+            done = Done{};
+        }
+        return;
+    }
+    if (!p.valid || GetTickCount64() - p.seen_ms > 500) return;
+    bool same = done.any && done.count == count && done.version == version && std::hypot(p.x - done.x, p.z - done.z) < 10.0;
+    for (int i = 0; same && i < count; ++i)
+        same = marks[i].x == done.marks[i].x && marks[i].z == done.marks[i].z && marks[i].r == done.marks[i].r && marks[i].g == done.marks[i].g &&
+               marks[i].b == done.marks[i].b;
+    if (same) return;
+    auto lines = std::make_shared<std::vector<minimap::Line>>();
+    for (int i = 0; i < count; ++i) {
+        if (std::hypot(marks[i].x - p.x, marks[i].z - p.z) < 30.0) continue;
+        minimap::Line line;
+        line.tx = marks[i].x;
+        line.tz = marks[i].z;
+        line.r = marks[i].r;
+        line.g = marks[i].g;
+        line.b = marks[i].b;
+        if (graph.find(p.x, p.y, p.z, marks[i].x, marks[i].z, line.xz, line.half) && line.xz.size() >= 4) lines->push_back(std::move(line));
+    }
+    if (!lines->empty() && !g_said.exchange(true)) slog("routes: the way to your job is drawn along the roads");
+    publish(lines);
+    for (int i = 0; i < count; ++i) done.marks[i] = marks[i];
+    done.count = count;
+    done.x = p.x;
+    done.z = p.z;
+    done.version = version;
+    done.any = true;
+}
+
+}
+
 std::wstring g_stormworks_data, g_game_tiles;
 
 uint64_t tiles_signature()
@@ -1350,9 +1776,18 @@ uint64_t tiles_signature()
 DWORD WINAPI file_thread(void*)
 {
     uint64_t loaded = ~0ull, last = ~0ull;
-    for (;;) {
+    route::Graph graph;
+    unsigned graph_version = 0;
+    routes::Done done;
+    for (unsigned tick = 0;; ++tick) {
+        if (tick % 8 != 0) {
+            routes::update(graph, graph_version, done);
+            Sleep(250);
+            continue;
+        }
         Settings s = read_settings();
         g_hide_clock.store(s.hide_clock, std::memory_order_relaxed);
+        g_items.store(s.items, std::memory_order_relaxed);
         g_server_temperature.store(s.server_temperature, std::memory_order_relaxed);
         {
             Lock lock(g_lock);
@@ -1367,6 +1802,15 @@ DWORD WINAPI file_thread(void*)
             int base = count > 0 && !g_game_tiles.empty() ? minimap::load_tiles_from(g_game_tiles, tiles, true) : 0;
             std::vector<minimap::Vertex> vertices;
             minimap::build_vertices(tiles, vertices);
+            ULONGLONG began = GetTickCount64();
+            route::Ground ground;
+            route::load_ground(tiles, g_game_tiles.empty() ? std::wstring() : g_game_tiles + L"\\..\\..", ground);
+            graph.build(tiles, ground);
+            ++graph_version;
+            if (count > 0)
+                slog("routes: %zu road cells, %zu with a height from %d map files, %zu with a bridge or tunnel, %zu on a one-way road, %zu underpasses, %zu at 130 km/h, %zu at 50, %d parts, read in %llu ms",
+                     graph.road_cells(), graph.measured_cells(), ground.files, graph.stacked_cells(), graph.one_way_cells(), graph.tunnels(), graph.highway_cells(), graph.town_cells(), graph.parts(),
+                     static_cast<unsigned long long>(GetTickCount64() - began));
             if (count > 0)
                 slog("minimap: %d map tiles from %ls and %d of the game's own, %zu triangles", count, from.c_str(), base, vertices.size() / 3);
             else if (loaded != ~0ull) slog("minimap: this session has no map mod, so the minimap is hidden");
@@ -1376,15 +1820,21 @@ DWORD WINAPI file_thread(void*)
             loaded = now;
         }
         last = now;
-        Sleep(2000);
+        routes::update(graph, graph_version, done);
+        Sleep(250);
     }
 }
 
 void renderer_log(const char* text) { slog("minimap: %s", text); }
 
+void icons_log(const char* text) { slog("icons: %s", text); }
+
+const char* const kWheatTile = item_icon::kTile;
+
 struct Slot {
     HGLRC context = nullptr;
     minimap::Renderer* renderer = nullptr;
+    icons::Painter* painter = nullptr;
     unsigned version = 0;
     ULONGLONG used_ms = 0;
 };
@@ -1407,18 +1857,30 @@ void on_present(void* hdc, void*)
         delete slot->renderer;
         slot->renderer = new minimap::Renderer();
         slot->renderer->log = &renderer_log;
+        if (slot->painter && slot->painter->painted()) slot->painter->frame(false);
+        delete slot->painter;
+        slot->painter = new icons::Painter();
+        slot->painter->say = &icons_log;
+        if (!g_game_tiles.empty()) {
+            std::wstring ui = g_game_tiles + L"\\..\\..\\graphics\\ui\\";
+            slot->painter->add(ui + L"gameicons3\\atlas_gameicons3.txtr", ui + L"gameicons3\\atlas_gameicons3.xml", "knife, traffic cone and wheat icons",
+                               {{"item_whistle", &icons::knife}, {"item_c4", &icons::cone}, {kWheatTile, &icons::wheat}});
+        }
         slot->context = current;
         slot->version = 0;
     }
     slot->used_ms = GetTickCount64();
     minimap::Renderer* renderer = slot->renderer;
+    slot->painter->frame(g_items.load(std::memory_order_relaxed) && on_roadworks());
 
     Settings s;
     Player p;
+    std::shared_ptr<const std::vector<minimap::Line>> lines;
     {
         Lock lock(g_lock);
         s = g_settings;
         p = g_player;
+        lines = routes::g_lines;
         if (g_map_version != slot->version) {
             renderer->set_map(g_map);
             slot->version = g_map_version;
@@ -1431,18 +1893,67 @@ void on_present(void* hdc, void*)
         }
         return;
     }
-    if (!s.enabled || !p.valid || p.map_open) return;
-    if (GetTickCount64() - p.seen_ms > 500) return;
+    if (!p.valid || p.photo || GetTickCount64() - p.seen_ms > 500) return;
 
     HWND window = WindowFromDC(static_cast<HDC>(hdc));
     RECT rect{};
     if (!window || IsIconic(window) || !GetClientRect(window, &rect)) return;
+    if (p.map_open) {
+        int width = rect.right - rect.left, height = rect.bottom - rect.top;
+        if (!s.map_routes || width < 64 || height < 64) return;
+        minimap::Mark marks[minimap::kMaxMarks];
+        int count = waypoints::current(marks);
+        if (count == 0) return;
+        static int told = 0;
+        if (!minimap::map_view_ok(p.map_view, width, height)) {
+            if (told != 2) slog("routes: the big map's view does not read as expected, so no routes are drawn on it");
+            told = 2;
+            return;
+        }
+        std::vector<minimap::Line> straight;
+        for (int i = 0; i < count; ++i) {
+            bool routed = false;
+            if (lines)
+                for (const minimap::Line& line : *lines)
+                    routed = routed || (line.xz.size() >= 4 && std::fabs(marks[i].x - line.tx) < 1.0 && std::fabs(marks[i].z - line.tz) < 1.0);
+            if (routed || std::hypot(marks[i].x - p.x, marks[i].z - p.z) < 30.0) continue;
+            minimap::Line line;
+            line.xz = {static_cast<float>(p.x), static_cast<float>(p.z), static_cast<float>(marks[i].x), static_cast<float>(marks[i].z)};
+            line.half = {0.0f, 0.0f};
+            line.tx = marks[i].x, line.tz = marks[i].z;
+            line.r = marks[i].r, line.g = marks[i].g, line.b = marks[i].b;
+            straight.push_back(std::move(line));
+        }
+        std::vector<minimap::Vertex> shapes;
+        if (lines) minimap::Renderer::map_shapes(shapes, *lines, marks, count, p.x, p.z, p.map_view, width, height);
+        minimap::Renderer::map_shapes(shapes, straight, marks, count, p.x, p.z, p.map_view, width, height);
+        if (!shapes.empty() && told != 1) {
+            slog("routes: the way to your job is drawn on the big map too");
+            told = 1;
+        }
+        renderer->overlay(width, height, shapes);
+        return;
+    }
+    if (!s.enabled) return;
+
+    static double zoom = 1.0;
+    static ULONGLONG zoom_ms = 0;
+    ULONGLONG now = GetTickCount64();
+    double dt = zoom_ms ? std::min(static_cast<double>(now - zoom_ms) / 1000.0, 0.25) : 0.0;
+    zoom_ms = now;
+    double want = s.speed_zoom ? minimap::zoom_for_speed(p.speed) : 1.0;
+    zoom += (want - zoom) * (1.0 - std::exp(-dt / (want > zoom ? 0.6 : 0.5)));
+
+    std::vector<minimap::Blip> blips;
+    players::current(blips);
 
     minimap::View view;
+    view.lines = lines.get();
+    view.blips = &blips;
     view.x = p.x;
     view.z = p.z;
     view.heading = p.heading;
-    view.range_m = s.range;
+    view.range_m = s.range * zoom;
     view.rotate = s.rotate;
     view.corner = s.corner;
     view.size = s.size / 100.0;
@@ -1461,6 +1972,10 @@ extern "C" __declspec(dllexport) void* rwc_dropdown_functions(int again)
     if (again) native_dropdown::g_failed.store(false);
     return &native_dropdown::g_fn;
 }
+
+extern "C" __declspec(dllexport) void rwc_routes(int on) { routes::g_paused.store(on == 0); }
+
+extern "C" __declspec(dllexport) void rwc_on_roadworks(int on) { g_core_forced.store(on); }
 #endif
 
 extern "C" __declspec(dllexport) int swml_mod_init(const swml_api* api, swml_mod* mod)
@@ -1499,6 +2014,7 @@ extern "C" __declspec(dllexport) int swml_mod_init(const swml_api* api, swml_mod
         }
     g_settings = read_settings();
     g_hide_clock.store(g_settings.hide_clock);
+    g_items.store(g_settings.items);
     g_server_temperature.store(g_settings.server_temperature);
 
     bool have_map = false, have_season = false;
@@ -1513,10 +2029,14 @@ extern "C" __declspec(dllexport) int swml_mod_init(const swml_api* api, swml_mod
         have_map = map_state::setup(begin, end);
     }
     if (code) have_season = season::setup(begin, end);
-    bool have_clock = clock_panel::setup();
+    bool have_clock = code && clock_option::setup(end);
     if (code) native_dropdown::setup(begin, end);
+    if (code) item_icon::setup(begin, end);
     settings_row::setup();
     if (have_map) waypoints::setup();
+    if (have_map) hello::setup();
+    if (have_map) players::setup();
+    if (have_map) item_names::setup();
 
     HANDLE thread = CreateThread(nullptr, 0, &file_thread, nullptr, 0, nullptr);
     if (thread) CloseHandle(thread);

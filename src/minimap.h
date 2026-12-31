@@ -40,6 +40,7 @@ constexpr double kRoadWidth = 16.0;
 struct Tile {
     int i = -1, j = -1;
     double cx = 0, cz = 0;
+    std::wstring folder;
     std::vector<Vertex> layer[kFillLayers];
 };
 
@@ -176,6 +177,7 @@ inline int load_tiles_from(const std::wstring& folder, std::vector<Tile>& tiles,
         Tile tile;
         tile.i = i;
         tile.j = j;
+        tile.folder = folder;
         if (!read_file(folder + L"\\" + fd.cFileName, data) || !parse_tile(data, -28000.0 + 1000.0 * i, -25000.0 + 1000.0 * j, tile)) continue;
         tiles.push_back(std::move(tile));
         ++count;
@@ -312,9 +314,38 @@ struct Mark {
     uint8_t r = 255, g = 255, b = 255;
 };
 
+struct Blip {
+    double x = 0, z = 0;
+    uint8_t r = 255, g = 255, b = 255;
+    bool party = false;
+};
+
+struct Line {
+    std::vector<float> xz, half;
+    double tx = 0, tz = 0;
+    uint8_t r = 255, g = 255, b = 255;
+};
+
+constexpr double kRouteWidth = 7.0;
+
+inline double zoom_for_speed(double metres_per_second) { return std::clamp(1.0 + (metres_per_second - 5.0) / 45.0, 1.0, 2.0); }
+
+inline bool map_view_ok(const double* m, int width, int height)
+{
+    for (int i = 0; i < 16; ++i)
+        if (!std::isfinite(m[i])) return false;
+    if (m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0) return false;
+    if (m[0] < 1e-6 || m[0] > 0.2 || m[9] < 1e-6 || m[9] > 0.4) return false;
+    if (std::fabs(m[1]) > m[9] * 1e-3 || std::fabs(m[5]) > m[9] * 1e-3 || std::fabs(m[4]) > m[0] * 1e-3 || std::fabs(m[8]) > m[0] * 1e-3) return false;
+    double shape = (m[9] / m[0]) / (static_cast<double>(width) / static_cast<double>(height));
+    return shape > 0.97 && shape < 1.03;
+}
+
 struct View {
     Mark marks[kMaxMarks];
     int mark_count = 0;
+    const std::vector<Line>* lines = nullptr;
+    const std::vector<Blip>* blips = nullptr;
     double x = 0, z = 0;
     double heading = 0;
     double range_m = 300;
@@ -338,6 +369,67 @@ public:
     {
         master_ = std::move(vertices);
         dirty_ = true;
+    }
+
+    static void map_shapes(std::vector<Vertex>& out, const std::vector<Line>& lines, const Mark* marks, int mark_count, double px, double pz, const double* m,
+                           int width, int height)
+    {
+        double sx = width * 0.5, sy = height * 0.5;
+        for (const Line& line : lines) {
+            bool wanted = false;
+            for (int i = 0; i < mark_count; ++i) wanted = wanted || (std::fabs(marks[i].x - line.tx) < 1.0 && std::fabs(marks[i].z - line.tz) < 1.0);
+            size_t n = line.xz.size() / 2;
+            if (!wanted || n < 2) continue;
+            size_t first = 0;
+            double best = 1e30;
+            for (size_t i = 0; i < n && i < 60; ++i) {
+                double d = std::hypot(line.xz[i * 2] - px, line.xz[i * 2 + 1] - pz);
+                if (d < best) best = d, first = i;
+            }
+            std::vector<double> p, wide;
+            for (size_t i = std::min(first, n - 2); i < n; ++i) {
+                double x = line.xz[i * 2], z = line.xz[i * 2 + 1];
+                p.push_back((x * m[0] + z * m[8] + m[12]) * sx);
+                p.push_back((x * m[1] + z * m[9] + m[13]) * sy);
+                wide.push_back(std::max((i < line.half.size() ? line.half[i] : kRouteWidth * 0.5) * m[0] * sx, 1.5));
+            }
+            strip(out, p, wide, std::hypot(sx, sy) * 1.2, line.r, line.g, line.b);
+        }
+    }
+
+    void overlay(int width, int height, std::vector<Vertex>& shapes)
+    {
+        if (failed_ || shapes.empty() || width < 64 || height < 64) return;
+        if (ready_ && !alive()) forget();
+        if (!ready_ && !init()) {
+            failed_ = true;
+            return;
+        }
+        for (Vertex& v : shapes) {
+            v.x = static_cast<float>(v.x / (width * 0.5));
+            v.z = static_cast<float>(v.z / (height * 0.5));
+        }
+        Saved saved;
+        save(saved);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(kFramebufferSrgb);
+        glDisable(kRasterizerDiscard);
+        glDisable(kSampleAlphaToCoverage);
+        glDisable(GL_BLEND);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_FALSE);
+        gl_.BindFramebuffer(kFramebuffer, 0);
+        glViewport(0, 0, width, height);
+        gl_.UseProgram(map_prog_);
+        gl_.Uniform4f(u_scale_, 1.0f, 1.0f, 1.0f, flip_);
+        gl_.BindVertexArray(dyn_vao_);
+        gl_.BindBuffer(kArrayBuffer, dyn_vbo_);
+        gl_.BufferData(kArrayBuffer, static_cast<GLsizeiptr>(shapes.size() * sizeof(Vertex)), shapes.data(), kStreamDraw);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(shapes.size()));
+        restore(saved);
     }
 
     void draw(int width, int height, const View& view)
@@ -403,7 +495,25 @@ public:
 
             std::vector<Vertex> shapes;
             float mark_dir[kMaxMarks][2] = {};
+            bool routed[kMaxMarks] = {};
             int marks = std::clamp(view.mark_count, 0, kMaxMarks);
+            if (view.lines)
+                for (const Line& line : *view.lines) {
+                    bool wanted = false;
+                    for (int i = 0; i < marks; ++i) {
+                        if (std::fabs(view.marks[i].x - line.tx) >= 1.0 || std::fabs(view.marks[i].z - line.tz) >= 1.0) continue;
+                        wanted = true;
+                        routed[i] = line.xz.size() >= 4;
+                    }
+                    if (wanted) trail(shapes, line, view.x, view.z, c, s, px_per_m, half);
+                }
+            if (view.blips)
+                for (const Blip& blip : *view.blips) {
+                    double dx = blip.x - view.x, dz = blip.z - view.z;
+                    double vx = (dx * c - dz * s) * px_per_m, vy = (dx * s + dz * c) * px_per_m;
+                    if (std::hypot(vx, vy) >= half * 0.96) continue;
+                    disc(shapes, vx, vy, half * 0.055, blip.r, blip.g, blip.b);
+                }
             for (int i = 0; i < marks; ++i) {
                 const Mark& m = view.marks[i];
                 double dx = m.x - view.x, dz = m.z - view.z;
@@ -413,7 +523,7 @@ public:
                     mark_dir[i][0] = static_cast<float>(vx / dist);
                     mark_dir[i][1] = static_cast<float>(vy / dist);
                 }
-                if (dist * px_per_m < half * 0.9) dot(shapes, vx * px_per_m, vy * px_per_m, half * 0.055, m);
+                if (dist * px_per_m < half * 0.9) dot(shapes, vx * px_per_m, vy * px_per_m, half * 0.055, m.r, m.g, m.b, 24, 24, 22);
             }
             arrow(shapes, view.rotate ? 0.0 : view.heading, half * 0.13);
             if (view.rotate) north_mark(shapes, view.heading, half);
@@ -434,7 +544,7 @@ public:
             gl_.Uniform4f(u_place_, static_cast<float>(cx), static_cast<float>(cy), static_cast<float>(width), static_cast<float>(height));
             gl_.Uniform4f(u_size_, static_cast<float>(radius), static_cast<float>(border), flip_, static_cast<float>(std::clamp(view.opacity, 0.0, 1.0)));
             for (int i = 0; i < kMaxMarks; ++i) {
-                bool on = i < marks && (mark_dir[i][0] != 0 || mark_dir[i][1] != 0);
+                bool on = i < marks && !routed[i] && (mark_dir[i][0] != 0 || mark_dir[i][1] != 0);
                 gl_.Uniform4f(u_mark_[i], mark_dir[i][0], mark_dir[i][1], 0.968f, on ? 1.0f : 0.0f);
                 if (on) gl_.Uniform4f(u_tint_[i], view.marks[i].r / 255.0f, view.marks[i].g / 255.0f, view.marks[i].b / 255.0f, 1.0f);
             }
@@ -738,19 +848,63 @@ private:
         add(1.0, 255, 0.0);
     }
 
-    static void dot(std::vector<Vertex>& out, double x, double y, double radius, const Mark& m)
+    static void strip(std::vector<Vertex>& out, const std::vector<double>& p, const std::vector<double>& wide, double reach, uint8_t r, uint8_t g, uint8_t b)
     {
-        auto ring = [&](double r, uint8_t red, uint8_t green, uint8_t blue) {
-            const int steps = 20;
-            for (int i = 0; i < steps; ++i) {
-                double a0 = 6.283185307179586 * i / steps, a1 = 6.283185307179586 * (i + 1) / steps;
-                out.push_back(Vertex{static_cast<float>(x), static_cast<float>(y), red, green, blue, 255});
-                out.push_back(Vertex{static_cast<float>(x + std::cos(a0) * r), static_cast<float>(y + std::sin(a0) * r), red, green, blue, 255});
-                out.push_back(Vertex{static_cast<float>(x + std::cos(a1) * r), static_cast<float>(y + std::sin(a1) * r), red, green, blue, 255});
-            }
-        };
-        ring(radius * 1.35, 24, 24, 22);
-        ring(radius, m.r, m.g, m.b);
+        for (size_t i = 0; i + 3 < p.size(); i += 2) {
+            double ax = p[i], ay = p[i + 1], bx = p[i + 2], by = p[i + 3];
+            if (std::hypot(ax, ay) > reach && std::hypot(bx, by) > reach) continue;
+            double len = std::hypot(bx - ax, by - ay);
+            if (len < 0.01) continue;
+            double w = (wide[i / 2] + wide[i / 2 + 1]) * 0.5;
+            double ux = (bx - ax) / len, uy = (by - ay) / len;
+            ax -= ux * w * 0.4, ay -= uy * w * 0.4, bx += ux * w * 0.4, by += uy * w * 0.4;
+            double nx = -uy * w, ny = ux * w;
+            Vertex v[4] = {
+                Vertex{static_cast<float>(ax + nx), static_cast<float>(ay + ny), r, g, b, 255},
+                Vertex{static_cast<float>(ax - nx), static_cast<float>(ay - ny), r, g, b, 255},
+                Vertex{static_cast<float>(bx - nx), static_cast<float>(by - ny), r, g, b, 255},
+                Vertex{static_cast<float>(bx + nx), static_cast<float>(by + ny), r, g, b, 255},
+            };
+            out.insert(out.end(), {v[0], v[1], v[2], v[0], v[2], v[3]});
+        }
+    }
+
+    static void trail(std::vector<Vertex>& out, const Line& line, double x, double z, double c, double s, double px_per_m, double half)
+    {
+        size_t n = line.xz.size() / 2;
+        if (n < 2) return;
+        size_t first = 0;
+        double best = 1e30;
+        for (size_t i = 0; i < n && i < 60; ++i) {
+            double d = std::hypot(line.xz[i * 2] - x, line.xz[i * 2 + 1] - z);
+            if (d < best) best = d, first = i;
+        }
+        std::vector<double> p, wide;
+        for (size_t i = std::min(first, n - 2); i < n; ++i) {
+            double dx = line.xz[i * 2] - x, dz = line.xz[i * 2 + 1] - z;
+            p.push_back((dx * c - dz * s) * px_per_m);
+            p.push_back((dx * s + dz * c) * px_per_m);
+            wide.push_back(std::max((i < line.half.size() ? line.half[i] : kRouteWidth * 0.5) * px_per_m, 0.8));
+        }
+        strip(out, p, wide, half * 1.5, line.r, line.g, line.b);
+    }
+
+    static void disc(std::vector<Vertex>& out, double x, double y, double r, uint8_t red, uint8_t green, uint8_t blue)
+    {
+        const int steps = 20;
+        for (int i = 0; i < steps; ++i) {
+            double a0 = 6.283185307179586 * i / steps, a1 = 6.283185307179586 * (i + 1) / steps;
+            out.push_back(Vertex{static_cast<float>(x), static_cast<float>(y), red, green, blue, 255});
+            out.push_back(Vertex{static_cast<float>(x + std::cos(a0) * r), static_cast<float>(y + std::sin(a0) * r), red, green, blue, 255});
+            out.push_back(Vertex{static_cast<float>(x + std::cos(a1) * r), static_cast<float>(y + std::sin(a1) * r), red, green, blue, 255});
+        }
+    }
+
+    static void dot(std::vector<Vertex>& out, double x, double y, double radius, uint8_t dot_r, uint8_t dot_g, uint8_t dot_b, uint8_t rim_r,
+                    uint8_t rim_g, uint8_t rim_b)
+    {
+        disc(out, x, y, radius * 1.35, rim_r, rim_g, rim_b);
+        disc(out, x, y, radius, dot_r, dot_g, dot_b);
     }
 
     static void north_mark(std::vector<Vertex>& out, double heading, double half)

@@ -6,6 +6,11 @@
 #include <string>
 
 static std::wstring g_mod_dir, g_settings;
+extern "C" {
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
 static uintptr_t g_game = 0;
 struct Hooked {
     std::string what;
@@ -15,6 +20,7 @@ struct Hooked {
 static std::vector<Hooked> g_hooks;
 static swml_callback g_season = nullptr;
 static swml_callback g_waypoints = nullptr;
+static swml_callback g_players = nullptr;
 static std::string g_topic;
 static swml_ui_callback g_ui = nullptr;
 static std::string g_ui_class, g_found_class;
@@ -59,6 +65,7 @@ static void fake_fade(void*, void* ctx, uint8_t alpha) { g_fades += std::to_stri
 static void* g_fake_table[40];
 static void* fake_allocate(size_t n)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     g_native_log += "new " + std::to_string(n) + ";";
     return calloc(1, 0x100);
 }
@@ -71,6 +78,7 @@ static void fake_reserve(GameString* s, uint32_t n)
 }
 static void* fake_construct(void* self, float x, float y, float w, float h, void*, GameString* name)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     poke(self, 0x8, x), poke(self, 0xC, y), poke(self, 0x10, w), poke(self, 0x14, h);
     poke<uint16_t>(self, 0x1C, 1);
     g_fake_table[30] = reinterpret_cast<void*>(&fake_fade);
@@ -101,6 +109,7 @@ static void* fake_add_child(void* parent, void* ctx, void* child)
 }
 static void fake_add_item(void* list, void* ctx, uint32_t value, const GameString* text)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     uint32_t n = peek<uint32_t>(list, 0xB0);
     peek<uint32_t*>(list, 0xA0)[n] = value;
     poke<uint32_t>(list, 0xB0, n + 1);
@@ -115,12 +124,23 @@ static void fake_add_item(void* list, void* ctx, uint32_t value, const GameStrin
 }
 static void fake_set_text(void* element, void* ctx, const GameString* s)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     if (element == g_field && ctx == &g_fake_ctx) g_field_text.assign(s->data, s->len);
 }
 
 static void original_stub(void*, void*, void*, void*, void*) { ++g_original_calls; }
+static int g_game_update_calls = 0;
+static void* g_game_update_options = nullptr;
+static uintptr_t game_update_stub(void*, void*, void* options, void*)
+{
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    ++g_game_update_calls;
+    g_game_update_options = options;
+    return 5;
+}
 static uintptr_t update_stub(void* weather, void*, void*, void*, void*, void*, void*, void*)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     ++g_update_calls;
     float own = 0.25f;
     memcpy(static_cast<uint8_t*>(weather) + 0xB0, &own, 4);
@@ -138,11 +158,38 @@ static uintptr_t sample_stub(void* weather, void*, void*, uintptr_t)
     memcpy(&g_seen_in_sample, static_cast<uint8_t*>(weather) + 0xB0, 4);
     return 9;
 }
+static int g_hello_sends = 0;
+static char g_hello_topic[96] = "";
+static uint8_t g_hello_payload[8] = {};
+static uint32_t g_hello_size = 0;
+static uint64_t g_hello_peer = 0;
+static swml_result v2_send(swml_mod*, const swml_peer* peer, const char* topic, const void* data, uint32_t size, swml_handle* operation)
+{
+    ++g_hello_sends;
+    snprintf(g_hello_topic, sizeof(g_hello_topic), "%s", topic ? topic : "");
+    g_hello_size = size;
+    if (data && size <= sizeof(g_hello_payload)) memcpy(g_hello_payload, data, size);
+    g_hello_peer = peer ? peer->generation : 0;
+    if (operation) *operation = 77;
+    return SWML_OK;
+}
+
+static swml_callback g_net_result = nullptr;
 static swml_result v2_subscribe(swml_mod*, const char* topic, swml_callback cb, void*, swml_handle* handle)
 {
+    if (strcmp(topic, "roadworks_client.net.result") == 0) {
+        g_net_result = cb;
+        *handle = 6;
+        return SWML_OK;
+    }
     if (!strcmp(topic, "roadworks_core.waypoints")) {
         g_waypoints = cb;
         *handle = 4;
+        return SWML_OK;
+    }
+    if (!strcmp(topic, "roadworks_core.players")) {
+        g_players = cb;
+        *handle = 5;
         return SWML_OK;
     }
     g_topic = topic;
@@ -174,12 +221,14 @@ static swml_result ui_watch(swml_mod*, const char* native_class, swml_ui_callbac
 static uint64_t v4_caps() { return SWML_V4_CAP_UI_SETTINGS_PAGES; }
 static swml_result page_active(swml_mod*, swml_ui_handle page, int* active)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     if (page != 200) return SWML_NOT_FOUND;
     *active = g_page_active;
     return SWML_OK;
 }
 static swml_result ui_children(swml_mod*, swml_ui_handle parent, swml_ui_handle* out, uint32_t capacity, uint32_t* needed)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     if (parent != 200) return SWML_NOT_FOUND;
     *needed = 11;
     if (capacity < 11) return SWML_BUFFER_SMALL;
@@ -188,6 +237,7 @@ static swml_result ui_children(swml_mod*, swml_ui_handle parent, swml_ui_handle*
 }
 static swml_result ui_inspect(swml_mod*, swml_ui_handle element, swml_ui_info* info)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     if (element == 101) info->rect = g_panel_rect;
     else if (element == 200) info->rect = swml_ui_rect{0, 0, 3.6f, 2.0f, SWML_UI_TOP_LEFT};
     else if (element >= 201 && element <= 208) info->rect = swml_ui_rect{0, -(0.05f + 0.24f * float(element - 201)), 0.65f, 0.22f, SWML_UI_TOP_LEFT};
@@ -212,12 +262,14 @@ static swml_result ui_destroy(swml_mod*, swml_ui_handle element)
 }
 static swml_result ui_set_text(swml_mod*, swml_ui_handle element, const char* text)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     if (!g_made.count(element)) return SWML_NOT_FOUND;
     g_text[element] = text;
     return SWML_OK;
 }
 static swml_result setting_write(swml_mod*, const wchar_t* section, const wchar_t* key, const wchar_t* value)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     char line[256];
     snprintf(line, sizeof(line), "%ls.%ls=%ls;", section, key, value);
     g_writes += line;
@@ -232,6 +284,7 @@ static swml_result ui_find_class(swml_mod*, swml_ui_handle root, const char* nat
 }
 static swml_result ui_set_rect(swml_mod*, swml_ui_handle element, const swml_ui_rect* rect)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     if (element != 101) return SWML_NOT_FOUND;
     g_panel_rect = *rect;
     ++g_panel_moves;
@@ -255,6 +308,34 @@ static const wchar_t* api_logs_dir() { return L"."; }
 static const wchar_t* api_settings_path(swml_mod*) { return g_settings.c_str(); }
 static uintptr_t api_game_base() { return g_game; }
 static int api_build_known() { return 1; }
+struct IconName {
+    char* data;
+    uint32_t len;
+    uint32_t cap;
+};
+struct HeldItem {
+    int32_t id;
+    int32_t state;
+    int32_t kind;
+};
+static char g_icon_text[32];
+static std::string g_slot_icon;
+static IconName* (*g_icon_detour)(IconName*, uint32_t, uint32_t) = nullptr;
+static IconName* icon_stub(IconName* out, uint32_t id, uint32_t)
+{
+    strcpy_s(g_icon_text, id == 28 ? "item_coal" : "item_c4");
+    out->data = g_icon_text;
+    out->len = static_cast<uint32_t>(strlen(g_icon_text));
+    out->cap = sizeof(g_icon_text);
+    return out;
+}
+static void* slot_stub(void*, void*, uint32_t slot, const HeldItem* item)
+{
+    IconName name{};
+    g_slot_icon = g_icon_detour ? g_icon_detour(&name, static_cast<uint32_t>(item->id), slot)->data : "";
+    return nullptr;
+}
+
 static int api_hook(swml_mod*, void* target, void* detour, void** original, const char* what)
 {
     printf("  [host] hook asked: %s at game+0x%llx\n", what, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target) - g_game));
@@ -266,6 +347,9 @@ static int api_hook(swml_mod*, void* target, void* detour, void** original, cons
     else if (name == "weather sample") *original = reinterpret_cast<void*>(&sample_stub);
     else if (name == "settings page init") *original = reinterpret_cast<void*>(&page_init_stub);
     else if (name == "settings page fade") *original = reinterpret_cast<void*>(&page_fade_stub);
+    else if (name == "game update") *original = reinterpret_cast<void*>(&game_update_stub);
+    else if (name == "item icon") *original = reinterpret_cast<void*>(&icon_stub);
+    else if (name == "inventory slot") *original = reinterpret_cast<void*>(&slot_stub);
     else return 0;
     return 1;
 }
@@ -275,12 +359,38 @@ static void api_on_frame(swml_mod*, swml_frame_cb, void*) {}
 static int api_on_loop(swml_mod*, swml_loop_begin_cb, swml_loop_end_cb, swml_loop_idle_cb, void*) { return 0; }
 static void api_set_status(swml_mod*, const char* text)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     g_status = text;
     printf("  [host] status: %s\n", text);
 }
 
+static LONG WINAPI crashed(EXCEPTION_POINTERS* info)
+{
+    void* at = info->ExceptionRecord->ExceptionAddress;
+    HMODULE module = nullptr;
+    wchar_t name[MAX_PATH] = L"?";
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(at), &module))
+        GetModuleFileNameW(module, name, MAX_PATH);
+    printf("CRASH: code %08lx at %ls+0x%llx, thread %lu, touching %p\n", info->ExceptionRecord->ExceptionCode, name,
+           static_cast<unsigned long long>(static_cast<uint8_t*>(at) - reinterpret_cast<uint8_t*>(module)), GetCurrentThreadId(),
+           reinterpret_cast<void*>(info->ExceptionRecord->NumberParameters > 1 ? info->ExceptionRecord->ExceptionInformation[1] : 0));
+    void* frames[24];
+    USHORT got = CaptureStackBackTrace(0, 24, frames, nullptr);
+    for (USHORT i = 0; i < got; ++i) {
+        HMODULE m = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(frames[i]), &m);
+        wchar_t n[MAX_PATH] = L"?";
+        if (m) GetModuleFileNameW(m, n, MAX_PATH);
+        const wchar_t* leaf = wcsrchr(n, L'\\');
+        printf("  frame %ls+0x%llx\n", leaf ? leaf + 1 : n, static_cast<unsigned long long>(static_cast<uint8_t*>(frames[i]) - reinterpret_cast<uint8_t*>(m)));
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    SetUnhandledExceptionFilter(crashed);
     if (argc < 5) {
         printf("usage: host_test <dll> <game exe copy> <mod folder> <output.bmp>\n");
         return 2;
@@ -314,6 +424,7 @@ int wmain(int argc, wchar_t** argv)
     v2.size = sizeof(v2);
     v2.capabilities = &no_caps;
     v2.subscribe = &v2_subscribe;
+    v2.network_send = &v2_send;
     swml_api_v3 v3{};
     v3.version = 1;
     v3.size = sizeof(v3);
@@ -367,11 +478,12 @@ int wmain(int argc, wchar_t** argv)
     void* sample_detour = find("weather sample", 0x325F90);
     void* page_detour = find("settings page init", 0x7584D0);
     void* fade_detour = find("settings page fade", 0x759350);
+    void* clock_detour = find("game update", 0x8B1270);
     printf("init returned %d, %zu hooks, present callback %s, topic %s, UI class %s\n", ok, g_hooks.size(), g_present ? "set" : "missing", g_topic.c_str(),
            g_ui_class.c_str());
     int failures = 0;
-    if (!ok || !g_detour || !update_detour || !air_detour || !sample_detour || !page_detour || !fade_detour || !g_present || !g_season || !g_ui || g_status != "OK" ||
-        g_topic != "roadworks_core.season" || g_ui_class != "c_ui_element_hud_interface") {
+    if (!ok || !g_detour || !update_detour || !air_detour || !sample_detour || !page_detour || !fade_detour || !clock_detour || !g_present || !g_season || g_status != "OK" ||
+        g_topic != "roadworks_core.season") {
         printf("FAILED: init\n");
         return 1;
     }
@@ -435,23 +547,37 @@ int wmain(int argc, wchar_t** argv)
     }
 
     {
-        swml_ui_event e{};
-        e.size = sizeof(e);
-        e.kind = SWML_UI_MOUNT;
-        e.root = 100;
-        g_ui(&e, nullptr);
-        e.kind = SWML_UI_UPDATE;
-        g_ui(&e, nullptr);
-        bool hidden = g_visible == 0 && g_visible_calls == 2 && g_found_class == "c_ui_element_time_date_panel";
-        printf("clock: the time panel is found and hidden on mount and on each update: %s\n", hidden ? "yes" : "NO");
-        if (!hidden) ++failures;
-        bool away = g_panel_moves == 1 && std::fabs(g_panel_rect.x - 99.95f) < 1e-3f && std::fabs(g_panel_rect.y + 0.05f) < 1e-6f &&
-                    g_panel_rect.anchor == SWML_UI_TOP_RIGHT;
-        g_panel_rect.x = -0.05f;
-        g_ui(&e, nullptr);
-        bool again = g_panel_moves == 2 && std::fabs(g_panel_rect.x - 99.95f) < 1e-3f;
-        printf("clock: the time panel is moved off the screen once, and again when the game puts it back: %s\n", away && again ? "yes" : "NO");
-        if (!away || !again) ++failures;
+        using GameUpdate = uintptr_t (*)(void*, void*, void*, void*);
+        auto game_update = reinterpret_cast<GameUpdate>(clock_detour);
+        std::vector<uint8_t> options(0x400, 0);
+        options[0x56] = 1, options[0x57] = 1;
+        uintptr_t r = game_update(nullptr, nullptr, options.data(), nullptr);
+        bool hidden = options[0x56] == 0 && options[0x57] == 1 && r == 5 && g_game_update_calls == 1 && g_game_update_options == options.data();
+        options[0x56] = 7;
+        game_update(nullptr, nullptr, options.data(), nullptr);
+        bool odd_kept = options[0x56] == 7;
+        game_update(nullptr, nullptr, nullptr, nullptr);
+        bool none_ok = g_game_update_calls == 3;
+        WritePrivateProfileStringW(L"hud", L"hide_clock", L"0", g_settings.c_str());
+        options[0x56] = 0;
+        for (int i = 0; i < 80 && options[0x56] != 1; ++i) {
+            Sleep(100);
+            options[0x56] = 0;
+            game_update(nullptr, nullptr, options.data(), nullptr);
+        }
+        bool shown = options[0x56] == 1;
+        WritePrivateProfileStringW(L"hud", L"hide_clock", nullptr, g_settings.c_str());
+        for (int i = 0; i < 80 && options[0x56] != 0; ++i) {
+            Sleep(100);
+            options[0x56] = 1;
+            game_update(nullptr, nullptr, options.data(), nullptr);
+        }
+        bool hidden_again = options[0x56] == 0;
+        bool clock_ok = hidden && odd_kept && none_ok && shown && hidden_again;
+        printf("clock: the game's own Clock setting is set to Hide %s, an odd value is left alone %s, with the mod's setting off it is set to Show %s, on again "
+               "Hide %s: %s\n",
+               hidden ? "yes" : "NO", odd_kept ? "yes" : "NO", shown ? "yes" : "NO", hidden_again ? "yes" : "NO", clock_ok ? "yes" : "NO");
+        if (!clock_ok) ++failures;
     }
 
     {
@@ -597,7 +723,7 @@ int wmain(int argc, wchar_t** argv)
         if (!hides || !shows) ++failures;
     }
 
-    std::vector<uint8_t> state(0x1100, 0);
+    std::vector<uint8_t> state(0x1200, 0);
     auto set_matrix = [&](double x, double y, double z, double heading_deg) {
         double h = heading_deg * 3.14159265358979 / 180.0, s = std::sin(h), c = std::cos(h);
         double m[16] = {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, x, y, z, 1};
@@ -614,6 +740,162 @@ int wmain(int argc, wchar_t** argv)
     }
 
     const int W = 1280, H = 720;
+    {
+        auto say = [&](swml_callback to, const char* topic) {
+            swml_network_message m{};
+            m.peer.generation = 4242;
+            m.data_size = 1;
+            swml_event e{};
+            e.size = sizeof(e);
+            e.topic = topic;
+            e.sender = "roadworks_core";
+            e.data = &m;
+            e.data_size = static_cast<uint32_t>(offsetof(swml_network_message, data) + 1);
+            if (to) to(&e, nullptr);
+        };
+        auto answer = [&](swml_handle operation, swml_result result) {
+            swml_network_result r{};
+            r.operation = operation;
+            r.result = result;
+            swml_event e{};
+            e.size = sizeof(e);
+            e.topic = "roadworks_client.net.result";
+            e.sender = "swml";
+            e.data = &r;
+            e.data_size = sizeof(r);
+            if (g_net_result) g_net_result(&e, nullptr);
+        };
+        say(g_players, "roadworks_core.players");
+        int first = g_hello_sends;
+        say(g_waypoints, "roadworks_core.waypoints");
+        bool ok_hello = first >= 1 && first <= 3 && g_hello_sends == first && strcmp(g_hello_topic, "roadworks_client.hello") == 0 && g_hello_size == 2 &&
+                        g_hello_payload[0] == 1 && g_hello_payload[1] == 1 && g_hello_peer == 4242;
+        printf("hello: on the server's first message it is told once, on topic %s, %u bytes %u %u, that this game draws its own routes on the big map: %s\n",
+               g_hello_topic, g_hello_size, g_hello_payload[0], g_hello_payload[1], ok_hello ? "yes" : "NO");
+        if (!ok_hello) ++failures;
+        answer(77, SWML_IO_ERROR);
+        Sleep(3300);
+        say(g_players, "roadworks_core.players");
+        int retried = g_hello_sends - first;
+        answer(77, SWML_OK);
+        say(g_players, "roadworks_core.players");
+        bool ok_retry = g_net_result && retried == 1 && g_hello_sends - first == 1;
+        printf("hello: a message that could not be sent is sent again after 3 s (%d), one that was sent is not repeated: %s\n", retried, ok_retry ? "yes" : "NO");
+        if (!ok_retry) ++failures;
+    }
+
+    {
+        auto on_roadworks = reinterpret_cast<void (*)(int)>(GetProcAddress(dll, "rwc_on_roadworks"));
+        uint8_t* image = reinterpret_cast<uint8_t*>(g_game);
+        auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+        size_t image_size = nt->OptionalHeader.SizeOfImage;
+        auto find_text = [&](const char* text) -> const char* {
+            size_t n = strlen(text) + 1;
+            for (size_t i = 0x1000; i + n < image_size; ++i)
+                if (image[i - 1] == 0 && memcmp(image + i, text, n) == 0) return reinterpret_cast<const char*>(image + i);
+            return nullptr;
+        };
+        struct GameText {
+            const char* key;
+            char* data;
+            uint32_t size;
+            uint32_t room;
+        };
+        struct Case {
+            const char* from;
+            const char* to;
+            uint32_t id;
+            char buffer[64];
+            GameText* text;
+        };
+        Case cases[4] = {{"C-4 Explosive", "Traffic Cone", 0x7A5, "", nullptr},
+                         {"Dog Whistle", "Knife", 0x887, "", nullptr},
+                         {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife", 0x888, "", nullptr},
+                         {"Uranium Ingot", "Wheat", 0x8A8, "", nullptr}};
+        bool placed = on_roadworks != nullptr;
+        for (Case& c : cases) {
+            c.text = reinterpret_cast<GameText*>(image + 0xDDEA10 + static_cast<size_t>(c.id) * 24);
+            DWORD old = 0;
+            if (!VirtualProtect(c.text, 24, PAGE_READWRITE, &old) && !VirtualProtect(c.text, 24, PAGE_WRITECOPY, &old)) placed = false;
+            const char* key = find_text(c.from);
+            if (!placed || !key) {
+                placed = false;
+                break;
+            }
+            strcpy_s(c.buffer, c.from);
+            c.text->key = key;
+            c.text->data = c.buffer;
+            c.text->size = static_cast<uint32_t>(strlen(c.from));
+            c.text->room = c.text->size + 1;
+        }
+        std::vector<uint8_t> blank(0x1100, 0);
+        auto all = [&](bool ours, int skip) {
+            bool ok = true;
+            for (int i = 0; i < 4; ++i) {
+                if (i == skip) continue;
+                const char* want = ours ? cases[i].to : cases[i].from;
+                ok = ok && strcmp(cases[i].buffer, want) == 0 && cases[i].text->size == strlen(want);
+            }
+            return ok;
+        };
+        bool swapped = false, back = false, small_kept = false, back_again = false;
+        if (placed) {
+            on_roadworks(1);
+            hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
+            swapped = all(true, -1);
+            Sleep(600);
+            on_roadworks(0);
+            hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
+            back = all(false, -1);
+            strcpy_s(cases[1].buffer, "Dog");
+            cases[1].text->size = 3, cases[1].text->room = 4;
+            Sleep(600);
+            on_roadworks(1);
+            hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
+            small_kept = all(true, 1) && strcmp(cases[1].buffer, "Dog") == 0 && cases[1].text->size == 3;
+            Sleep(600);
+            on_roadworks(0);
+            hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
+            back_again = all(false, 1) && strcmp(cases[1].buffer, "Dog") == 0;
+            on_roadworks(-1);
+        }
+        bool ok_names = placed && swapped && back && small_kept && back_again;
+        printf("names: on a Roadworks server the game's texts read %s, %s, %s: %s; off it they are the game's own again: %s; a text with too little room is left "
+               "alone: %s\n",
+               cases[0].to, cases[1].to, cases[3].to, swapped ? "yes" : "NO", back && back_again ? "yes" : "NO", small_kept ? "yes" : "NO");
+        if (!ok_names) ++failures;
+        hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+    }
+
+    {
+        auto on_roadworks = reinterpret_cast<void (*)(int)>(GetProcAddress(dll, "rwc_on_roadworks"));
+        g_icon_detour = reinterpret_cast<IconName* (*)(IconName*, uint32_t, uint32_t)>(find("item icon", 0x626C40));
+        auto slot_detour = reinterpret_cast<void* (*)(void*, void*, uint32_t, const HeldItem*)>(find("inventory slot", 0x62A9D0));
+        bool ok_held = on_roadworks && g_icon_detour && slot_detour;
+        std::string wheat, ore, cone, off, alone;
+        if (ok_held) {
+            HeldItem crop{28, 0, 11}, iron{28, 0, 1}, c4{31, 0, 0};
+            on_roadworks(1);
+            slot_detour(nullptr, nullptr, 3, &crop);
+            wheat = g_slot_icon;
+            slot_detour(nullptr, nullptr, 3, &iron);
+            ore = g_slot_icon;
+            slot_detour(nullptr, nullptr, 4, &c4);
+            cone = g_slot_icon;
+            IconName name{};
+            alone = g_icon_detour(&name, 28, 3)->data;
+            on_roadworks(0);
+            slot_detour(nullptr, nullptr, 3, &crop);
+            off = g_slot_icon;
+            on_roadworks(-1);
+            ok_held = wheat == "item_ap_ammo" && ore == "item_coal" && cone == "item_c4" && alone == "item_coal" && off == "item_coal";
+        }
+        printf("inventory: on a Roadworks server held wheat takes the tile %s, iron ore %s, the cone %s; off the server wheat takes %s: %s\n", wheat.c_str(),
+               ore.c_str(), cone.c_str(), off.c_str(), ok_held ? "yes" : "NO");
+        if (!ok_held) ++failures;
+    }
+
     GlWindow window;
     if (!window.create(W, H, true)) {
         printf("no OpenGL context\n");
@@ -639,6 +921,10 @@ int wmain(int argc, wchar_t** argv)
         if (out) *out = pixels;
         return changed;
     };
+
+    using RoutesFn = void (*)(int);
+    auto routes = reinterpret_cast<RoutesFn>(GetProcAddress(dll, "rwc_routes"));
+    if (routes) routes(0);
 
     int drawn = 0;
     std::vector<uint8_t> pixels;
@@ -669,6 +955,13 @@ int wmain(int argc, wchar_t** argv)
     hook(state.data(), nullptr, nullptr, nullptr, nullptr);
     if (frame("good state again", nullptr) < 10000) ++failures, printf("FAILED: not drawn again\n");
 
+    state[0x1158] = 1;
+    hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+    if (frame("photo mode", nullptr) != 0) ++failures, printf("FAILED: drawn in photo mode\n");
+    state[0x1158] = 0;
+    hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+    if (frame("after photo mode", nullptr) < 10000) ++failures, printf("FAILED: not drawn again after photo mode\n");
+
     {
         auto orange = [&](int& min_x, int& max_x, int& min_y, int& max_y) {
             std::vector<uint8_t> px;
@@ -686,6 +979,7 @@ int wmain(int argc, wchar_t** argv)
         };
         auto send = [&](const std::vector<uint8_t>& payload, uint32_t claimed) {
             swml_network_message m{};
+            m.peer.generation = 4242;
             m.data_size = claimed;
             memcpy(m.data, payload.data(), payload.size());
             swml_event e{};
@@ -726,6 +1020,352 @@ int wmain(int argc, wchar_t** argv)
         printf("job mark: none %d, north %d at the top %s, east %d at the right %s, 60 m away %d with a dot, bad messages keep it %d, cleared %d: %s\n", none,
                north, top ? "yes" : "NO", east, right ? "yes" : "NO", close_by, kept, cleared, ok_marks ? "yes" : "NO");
         if (!ok_marks) ++failures;
+    }
+
+    {
+        using CompressedImage = void(WINAPI*)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void*);
+        using GetCompressed = void(WINAPI*)(GLenum, GLint, void*);
+        auto compressed = reinterpret_cast<CompressedImage>(wglGetProcAddress("glCompressedTexImage2D"));
+        auto get_compressed = reinterpret_cast<GetCompressed>(wglGetProcAddress("glGetCompressedTexImage"));
+        auto on_roadworks = reinterpret_cast<void (*)(int)>(GetProcAddress(dll, "rwc_on_roadworks"));
+        struct Sheet {
+            std::vector<uint8_t> file;
+            std::vector<size_t> at;
+            std::vector<uint32_t> n;
+            GLuint texture = 0;
+            int side = 0;
+        };
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring ui(exe);
+        ui = ui.substr(0, ui.find_last_of(L"\\/")) + L"\\rom\\graphics\\ui\\";
+        auto load = [&](const std::wstring& path, Sheet& sheet) {
+            FILE* f = nullptr;
+            if (!compressed || !get_compressed || _wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            sheet.file.resize(static_cast<size_t>(size));
+            fread(sheet.file.data(), 1, sheet.file.size(), f);
+            fclose(f);
+            sheet.side = sheet.file[0x0D] | sheet.file[0x0E] << 8;
+            int mips = sheet.file[0x11];
+            size_t o = 0x13;
+            glGenTextures(1, &sheet.texture);
+            glBindTexture(GL_TEXTURE_2D, sheet.texture);
+            for (int level = 0; level < mips && (sheet.side >> level) >= 4; ++level) {
+                uint32_t n = 0;
+                memcpy(&n, sheet.file.data() + o, 4);
+                sheet.at.push_back(o + 4);
+                sheet.n.push_back(n);
+                compressed(GL_TEXTURE_2D, level, 0x83F3, sheet.side >> level, sheet.side >> level, 0, static_cast<GLsizei>(n), sheet.file.data() + o + 4);
+                o += 4 + n;
+            }
+            glTexParameteri(GL_TEXTURE_2D, 0x813D, static_cast<GLint>(sheet.at.size()) - 1);
+            return glGetError() == GL_NO_ERROR;
+        };
+        GLuint decoy = 0;
+        glGenTextures(1, &decoy);
+        glBindTexture(GL_TEXTURE_2D, decoy);
+        std::vector<uint8_t> grey(1024 * 1024, 0x55);
+        if (compressed) compressed(GL_TEXTURE_2D, 0, 0x83F3, 1024, 1024, 0, 1024 * 1024, grey.data());
+        Sheet items, map;
+        bool loaded = load(ui + L"gameicons3\\atlas_gameicons3.txtr", items) && load(ui + L"map\\atlas_mapicons.txtr", map);
+        auto same_levels = [&](Sheet& sheet) {
+            int same = 0;
+            glBindTexture(GL_TEXTURE_2D, sheet.texture);
+            for (size_t level = 0; level < sheet.at.size(); ++level) {
+                std::vector<uint8_t> now(sheet.n[level]);
+                get_compressed(GL_TEXTURE_2D, static_cast<GLint>(level), now.data());
+                if (memcmp(now.data(), sheet.file.data() + sheet.at[level], now.size()) == 0) ++same;
+            }
+            return same;
+        };
+        auto texels = [&](Sheet& sheet, int level) {
+            std::vector<uint8_t> out(static_cast<size_t>(sheet.side >> level) * (sheet.side >> level) * 4);
+            glBindTexture(GL_TEXTURE_2D, sheet.texture);
+            glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+            return out;
+        };
+        auto picture = [&](const std::vector<uint8_t>& px, int side, int x0, int y0, int x1, int y1, const wchar_t* name) {
+            std::wstring path(argv[4]);
+            path = path.substr(0, path.find_last_of(L"\\/") + 1) + name;
+            int w = x1 - x0, h = y1 - y0, pad = (4 - w * 3 % 4) % 4;
+            std::vector<uint8_t> body;
+            for (int y = y1 - 1; y >= y0; --y) {
+                for (int x = x0; x < x1; ++x) {
+                    const uint8_t* p = &px[(static_cast<size_t>(y) * side + x) * 4];
+                    int a = p[3];
+                    body.push_back(static_cast<uint8_t>((60 * (255 - a) + p[2] * a) / 255));
+                    body.push_back(static_cast<uint8_t>((40 * (255 - a) + p[1] * a) / 255));
+                    body.push_back(static_cast<uint8_t>((40 * (255 - a) + p[0] * a) / 255));
+                }
+                for (int i = 0; i < pad; ++i) body.push_back(0);
+            }
+            BITMAPFILEHEADER fh{};
+            BITMAPINFOHEADER ih{};
+            fh.bfType = 0x4D42, fh.bfOffBits = sizeof(fh) + sizeof(ih), fh.bfSize = fh.bfOffBits + static_cast<DWORD>(body.size());
+            ih.biSize = sizeof(ih), ih.biWidth = w, ih.biHeight = h, ih.biPlanes = 1, ih.biBitCount = 24;
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
+                fwrite(&fh, sizeof(fh), 1, f), fwrite(&ih, sizeof(ih), 1, f), fwrite(body.data(), 1, body.size(), f);
+                fclose(f);
+            }
+        };
+        bool ok_icons = false;
+        if (loaded && on_roadworks) {
+            int clean = same_levels(items) + same_levels(map), all = static_cast<int>(items.at.size() + map.at.size());
+            std::vector<uint8_t> items_before = texels(items, 0), map_before = texels(map, 0);
+            on_roadworks(0);
+            g_present(window.dc, nullptr);
+            on_roadworks(1);
+            for (int i = 0; i < 40; ++i) g_present(window.dc, nullptr);
+            GLint bound = 0;
+            glBindTexture(GL_TEXTURE_2D, decoy);
+            g_present(window.dc, nullptr);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+            std::vector<uint8_t> items_now = texels(items, 0), map_now = texels(map, 0), items_small = texels(items, 2);
+            auto alpha = [](const std::vector<uint8_t>& px, int side, int x, int y) { return static_cast<int>(px[(static_cast<size_t>(y) * side + x) * 4 + 3]); };
+            bool knife = alpha(items_now, 1024, 292 + 32, 292 + 32) > 200 && alpha(items_now, 1024, 292 + 4, 292 + 4) < 30 && alpha(items_now, 1024, 292 + 55, 292 + 55) < 30;
+            bool cone = alpha(items_now, 1024, 580 + 32, 148 + 45) > 200 && alpha(items_now, 1024, 580 + 32, 148 + 24) < 60 && alpha(items_now, 1024, 580 + 5, 148 + 10) < 30;
+            bool wheat = alpha(items_now, 1024, 220 + 31, 220 + 31) > 200 && alpha(items_now, 1024, 220 + 3, 220 + 3) < 30 && alpha(items_now, 1024, 220 + 60, 220 + 60) < 30;
+            bool small = alpha(items_small, 256, (292 + 32) / 4, (292 + 32) / 4) > 150 && alpha(items_small, 256, (292 + 6) / 4, (292 + 6) / 4) < 60;
+            auto outside = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, std::initializer_list<int> boxes) {
+                int changed = 0;
+                for (int y = 0; y < 1024; ++y)
+                    for (int x = 0; x < 1024; ++x) {
+                        bool in = false;
+                        for (auto it = boxes.begin(); it != boxes.end(); it += 2) in = in || (x >= *it - 4 && x < *it + 68 && y >= *(it + 1) - 4 && y < *(it + 1) + 68);
+                        if (!in && memcmp(&a[(static_cast<size_t>(y) * 1024 + x) * 4], &b[(static_cast<size_t>(y) * 1024 + x) * 4], 4) != 0) ++changed;
+                    }
+                return changed;
+            };
+            int strays = outside(items_before, items_now, {292, 292, 580, 148, 220, 220}) + outside(map_before, map_now, {});
+            picture(items_now, 1024, 216, 140, 648, 364, L"icons_items.bmp");
+            int painted = same_levels(items) + same_levels(map);
+            on_roadworks(0);
+            for (int i = 0; i < 3; ++i) g_present(window.dc, nullptr);
+            int restored = same_levels(items) + same_levels(map);
+            on_roadworks(-1);
+            ok_icons = clean == all && knife && cone && wheat && small && strays == 0 && all - painted >= 5 && restored == all && bound == static_cast<GLint>(decoy);
+            printf("icons: on a Roadworks server the game's sheets show a knife %s, a cone %s, wheat on a spare tile %s, also in the small sizes %s (%d of %d sizes "
+                   "changed), nothing else on the sheets changed (%d pixels), the game's own texture choice is kept %s, and off the server the sheets are "
+                   "the game's own again (%d of %d sizes): %s\n",
+                   knife ? "yes" : "NO", cone ? "yes" : "NO", wheat ? "yes" : "NO", small ? "yes" : "NO", all - painted, all, strays,
+                   bound == static_cast<GLint>(decoy) ? "yes" : "NO", restored, all, ok_icons ? "yes" : "NO");
+        } else printf("icons: the test could not load the game's icon sheets: NO\n");
+        if (!ok_icons) ++failures;
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    {
+        const double px = -23112.5, pz = -18856.5;
+        struct Box {
+            int n = 0, min_x = 0, max_x = 0, min_y = 0, max_y = 0;
+            double cx = 0, cy = 0;
+        };
+        auto spot = [&](int r, int g, int b) {
+            glViewport(0, 0, W, H);
+            glClearColor(0.35f, 0.5f, 0.7f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            g_present(window.dc, nullptr);
+            std::vector<uint8_t> px_now(size_t(W) * H * 4);
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px_now.data());
+            Box box;
+            box.min_x = W, box.min_y = H;
+            double sx = 0, sy = 0;
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const uint8_t* p = &px_now[(size_t(y) * W + x) * 4];
+                    if (std::abs(p[0] - r) > 8 || std::abs(p[1] - g) > 8 || std::abs(p[2] - b) > 8) continue;
+                    ++box.n, sx += x, sy += y;
+                    box.min_x = std::min(box.min_x, x), box.max_x = std::max(box.max_x, x);
+                    box.min_y = std::min(box.min_y, y), box.max_y = std::max(box.max_y, y);
+                }
+            if (box.n) box.cx = sx / box.n, box.cy = sy / box.n;
+            return box;
+        };
+        auto deliver = [&](swml_callback to, const char* topic, const std::vector<uint8_t>& payload) {
+            swml_network_message m{};
+            m.peer.generation = 4242;
+            m.data_size = static_cast<uint32_t>(payload.size());
+            memcpy(m.data, payload.data(), payload.size());
+            swml_event e{};
+            e.size = sizeof(e);
+            e.topic = topic;
+            e.sender = "roadworks_core";
+            e.data = &m;
+            e.data_size = static_cast<uint32_t>(offsetof(swml_network_message, data) + payload.size());
+            if (to) to(&e, nullptr);
+        };
+        struct Who {
+            double x, z;
+            uint8_t r, g, b, flags;
+        };
+        auto people = [&](const std::vector<Who>& list) {
+            std::vector<uint8_t> p(1 + list.size() * 12, 0);
+            p[0] = static_cast<uint8_t>(list.size());
+            for (size_t i = 0; i < list.size(); ++i) {
+                float x = static_cast<float>(list[i].x), z = static_cast<float>(list[i].z);
+                memcpy(&p[1 + i * 12], &x, 4);
+                memcpy(&p[5 + i * 12], &z, 4);
+                p[9 + i * 12] = list[i].r, p[10 + i * 12] = list[i].g, p[11 + i * 12] = list[i].b, p[12 + i * 12] = list[i].flags;
+            }
+            return p;
+        };
+        set_matrix(px, 71.8, pz, 0.0);
+        hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+        Sleep(300);
+        hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+        for (int i = 0; i < 40; ++i) {
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            spot(0, 0, 0);
+        }
+        hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+
+        Box none = spot(0, 200, 255);
+        Box dark_before = spot(24, 24, 22);
+        Box white_plain = spot(255, 255, 255);
+        deliver(g_players, "roadworks_core.players", people({{px + 100, pz, 0, 200, 255, 0}}));
+        Box one = spot(0, 200, 255);
+        Box dark_plain = spot(24, 24, 22);
+        deliver(g_players, "roadworks_core.players", people({{px + 100, pz, 0, 200, 255, 1}}));
+        Box party = spot(0, 200, 255);
+        Box white_party = spot(255, 255, 255);
+        deliver(g_players, "roadworks_core.players", people({{px + 100, pz, 0, 200, 255, 0}, {px - 100, pz, 0, 200, 255, 0}, {px + 5000, pz, 0, 200, 255, 0}}));
+        Box pair = spot(0, 200, 255);
+        std::vector<uint8_t> bad = people({{px, pz, 0, 200, 255, 0}});
+        bad.pop_back();
+        deliver(g_players, "roadworks_core.players", bad);
+        bad = people({{px, pz, 0, 200, 255, 0}});
+        bad[0] = 2;
+        deliver(g_players, "roadworks_core.players", bad);
+        Box kept = spot(0, 200, 255);
+        Box self;
+        self.cx = (pair.min_x + pair.max_x) * 0.5, self.cy = pair.cy;
+        bool ok_people = g_players && none.n == 0 && one.n >= 8 && pair.n == one.n * 2 && party.n == one.n && white_party.n == white_plain.n && dark_plain.n <= dark_before.n &&
+                         kept.n == pair.n &&
+                         one.cx > self.cx + 15 && std::fabs(one.cy - self.cy) < 2;
+        printf("players: none %d, one dot %d px 100 m east at %.0f,%.0f, no outline for it or for a party member (%d px again, %d dark px before and %d with it), two 100 m east and "
+               "west %d px from x %d to %d and one 5 km away not drawn, bad messages keep them %d: %s\n",
+               none.n, one.n, one.cx, one.cy, party.n, dark_before.n, dark_plain.n, pair.n, pair.min_x, pair.max_x, kept.n, ok_people ? "yes" : "NO");
+        if (!ok_people) ++failures;
+
+        int still = pair.max_x - pair.min_x;
+        double z = pz;
+        Box moving;
+        for (int i = 0; i < 16; ++i) {
+            Sleep(250);
+            z += 10.0;
+            set_matrix(px, 71.8, z, 0.0);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            deliver(g_players, "roadworks_core.players", people({{px + 100, z, 0, 200, 255, 0}, {px - 100, z, 0, 200, 255, 0}}));
+            moving = spot(0, 200, 255);
+        }
+        int fast = moving.max_x - moving.min_x;
+        WritePrivateProfileStringW(L"minimap", L"speed_zoom", L"0", g_settings.c_str());
+        Box fixed;
+        for (int i = 0; i < 36; ++i) {
+            Sleep(250);
+            z += 10.0;
+            set_matrix(px, 71.8, z, 0.0);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            deliver(g_players, "roadworks_core.players", people({{px + 100, z, 0, 200, 255, 0}, {px - 100, z, 0, 200, 255, 0}}));
+            fixed = spot(0, 200, 255);
+        }
+        int off = fixed.max_x - fixed.min_x;
+        WritePrivateProfileStringW(L"minimap", L"speed_zoom", nullptr, g_settings.c_str());
+        bool ok_zoom = still > 40 && fast < still * 0.75 && fast > still * 0.5 && std::abs(off - still) <= 3;
+        printf("zoom: two dots 200 m apart are %d px apart standing, %d px at 144 km/h, %d px with the setting off: %s\n", still, fast, off,
+               ok_zoom ? "yes" : "NO");
+        if (!ok_zoom) ++failures;
+
+        deliver(g_players, "roadworks_core.players", people({}));
+        Box gone = spot(0, 200, 255);
+        set_matrix(px, 71.8, pz, 0.0);
+        hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+        Sleep(300);
+        hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+        for (int i = 0; i < 60; ++i) {
+            Sleep(50);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            spot(0, 0, 0);
+        }
+        std::vector<uint8_t> job(13, 0);
+        float jx = -21900.0f, jz = -17700.0f;
+        job[0] = 1;
+        memcpy(&job[1], &jx, 4);
+        memcpy(&job[5], &jz, 4);
+        job[9] = 255, job[10] = 0, job[11] = 255;
+        deliver(g_waypoints, "roadworks_core.waypoints", job);
+        Box plain = spot(255, 0, 255);
+        if (routes) routes(1);
+        Box line;
+        auto holds = [&](const Box& box) { return plain.cx >= box.min_x && plain.cx <= box.max_x && plain.cy >= box.min_y && plain.cy <= box.max_y; };
+        for (int i = 0; i < 40 && (line.n == 0 || holds(line)); ++i) {
+            Sleep(100);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            line = spot(255, 0, 255);
+        }
+        bool reaches = line.max_x > self.cx - 8 && line.min_x < self.cx + 8 && line.max_x - line.min_x + line.max_y - line.min_y > 50;
+        bool no_ring = plain.max_x > self.cx + 30 && !holds(line);
+        if (routes) routes(0);
+        Box paused;
+        for (int i = 0; i < 20; ++i) {
+            Sleep(50);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            paused = spot(255, 0, 255);
+        }
+        std::vector<uint8_t> clear(1, 0);
+        deliver(g_waypoints, "roadworks_core.waypoints", clear);
+        bool ok_route = routes && gone.n == 0 && plain.n > 40 && line.n > 60 && reaches && no_ring && paused.n == plain.n;
+        printf("route: the job mark alone %d px, with the way along the roads %d px from x %d to %d and y %d to %d (you are at %.0f,%.0f) and no mark on the ring %s, without again %d: "
+               "%s\n",
+               plain.n, line.n, line.min_x, line.max_x, line.min_y, line.max_y, self.cx, self.cy, no_ring ? "yes" : "NO", paused.n, ok_route ? "yes" : "NO");
+        if (!ok_route) ++failures;
+        if (line.n > 0) {
+            if (routes) routes(1);
+            deliver(g_waypoints, "roadworks_core.waypoints", job);
+            for (int i = 0; i < 30; ++i) {
+                Sleep(100);
+                hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                Box now = spot(255, 0, 255);
+                if (now.n > 60 && now.max_x < self.cx + 30) break;
+            }
+            double half_w = 600.0, half_h = half_w * H / W;
+            double view[16] = {1 / half_w, 0, 0, 0, 0, 0, -0.0005, 0, 0, 1 / half_h, 0, 0, -px / half_w, -pz / half_h, -0.9, 1};
+            memcpy(state.data() + 0x7A0, view, sizeof(view));
+            state[0x4F8] = 0;
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            Box big = spot(255, 0, 255);
+            view[0] = 1 / (half_w * 2), view[12] = -px / (half_w * 2);
+            memcpy(state.data() + 0x7A0, view, sizeof(view));
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            Box odd = spot(255, 0, 255);
+            state[0x4F8] = 1;
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            bool ok_big = big.n > 300 && big.max_x - big.min_x + big.max_y - big.min_y > 300 && big.min_x < W / 2 + 12 && big.max_x > W / 2 - 12 && odd.n == 0;
+            printf("big map: with the map open the way is drawn across it, %d px from x %d to %d and y %d to %d (the middle is %d,%d), and nothing when its view "
+                   "does not fit the window (%d px): %s\n",
+                   big.n, big.min_x, big.max_x, big.min_y, big.max_y, W / 2, H / 2, odd.n, ok_big ? "yes" : "NO");
+            if (!ok_big) ++failures;
+            deliver(g_players, "roadworks_core.players", people({{px + 60, pz + 40, 255, 255, 255, 0}, {px - 80, pz - 30, 90, 200, 90, 1}}));
+            std::vector<uint8_t> shot;
+            WritePrivateProfileStringW(L"minimap", L"size", L"70", g_settings.c_str());
+            for (int i = 0; i < 40; ++i) {
+                Sleep(100);
+                hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                frame("route and players", &shot);
+            }
+            char path[600];
+            snprintf(path, sizeof(path), "%ls.route.bmp", argv[4]);
+            write_bmp(path, W, H, shot);
+            WritePrivateProfileStringW(L"minimap", L"size", nullptr, g_settings.c_str());
+            if (routes) routes(0);
+            deliver(g_waypoints, "roadworks_core.waypoints", clear);
+            deliver(g_players, "roadworks_core.players", people({}));
+            Sleep(2600);
+        }
     }
 
     {
