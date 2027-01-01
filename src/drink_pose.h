@@ -14,6 +14,7 @@ constexpr double kLidAcross = -0.064, kLidSide = -0.047, kLidSideWoman = -0.052,
 constexpr double kEyeTip = 62.0 * kDegree, kEyeStand[3] = {0.05, -0.10, 0.05}, kEyeDrink[3] = {0.05, -0.07, 0.025}, kEyeRest[3] = {0.06, -0.10, 0.04};
 constexpr double kEyeDip = 0.03, kEyeUp = 10.0 * kDegree, kEyeUpMost = 40.0 * kDegree, kStretch = 0.95, kArmMan = 0.459, kArmLady = 0.4245;
 constexpr double kWoman = 0.144;
+constexpr double kCarryDown[3] = {0.10, -0.45, 0.08}, kCarryEyes[3] = {0.06, 0.07, 0.41}, kCarrySeat[3] = {0.08, -0.10, 0.40}, kCarryTurn = 90.0 * kDegree;
 constexpr double kLiftMs = 520.0, kLowerMs = 420.0, kHoldMs = 1450.0, kOpenMs = 560.0;
 
 struct Body {
@@ -204,6 +205,30 @@ inline bool pose(double amount, const float* aim, const double* chest, const flo
     }
     out->elbow_share = ease(amount * 2.0);
     out->head_back = level * lift + back * tip;
+    return true;
+}
+
+inline bool carry(const float* aim, const float* shoulder, const float* turn, bool eyes, bool seated, float* hand, float* kick)
+{
+    Turn to = {{{{aim[0], aim[1], aim[2]}}, {{aim[3], aim[4], aim[5]}}, {{aim[6], aim[7], aim[8]}}}};
+    double across = std::hypot(to.row[0][0], to.row[0][2]);
+    if (!(across > 0.5) || !std::isfinite(aim[4]) || !std::isfinite(aim[7])) return false;
+    Turn level;
+    level.row[0] = {{to.row[0][0] / across, 0.0, to.row[0][2] / across}};
+    level.row[1] = {{0.0, 1.0, 0.0}};
+    level.row[2] = {{-level.row[0][2], 0.0, level.row[0][0]}};
+    const double* spot = eyes ? kCarryEyes : seated ? kCarrySeat : kCarryDown;
+    Vec at = {{spot[0], spot[1], spot[2]}};
+    if (!eyes) at = against(through(at, level), to);
+    double most = kStretch * (std::fabs(shoulder[0]) < kWoman ? kArmLady : kArmMan), far_out = std::sqrt(dot(at, at));
+    if (far_out > most) at = mix(at, most / far_out, at, 0.0);
+    double angle = std::atan2(dot(level.row[2], to.row[2]), dot(level.row[2], to.row[1]));
+    const double angles[3] = {0.0, angle, 0.0};
+    for (int i = 0; i < 3; ++i) {
+        hand[i] = static_cast<float>(at[i]);
+        kick[i] = static_cast<float>(angles[i] - turn[i]);
+        if (!std::isfinite(hand[i]) || !std::isfinite(kick[i])) return false;
+    }
     return true;
 }
 

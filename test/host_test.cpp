@@ -105,18 +105,19 @@ struct MeshPath {
 };
 static bool g_has_open = true;
 static int g_loads = 0;
-static uint8_t g_mesh_data[4][0x58];
-static void* g_mesh_refs[4][2];
-static void* g_shelf[0x300];
+static uint8_t g_mesh_data[5][0x58];
+static void* g_mesh_refs[5][2];
+static void* g_shelf[0x1800];
+static int g_fist_seen[2] = {-1, -1};
 static uintptr_t load_stub(void*, void*, const MeshPath* path, void** out)
 {
     ++g_loads;
-    int which = strcmp(path->data, "meshes/roadworks_beer_open.mesh") == 0 ? 1 : strcmp(path->data, "meshes/equipment_handitem_smg_ammo.mesh") == 0 ? 2 : strcmp(path->data, "meshes/equipment_handitem_c4_detonator.mesh") == 0 ? 3 : 0;
-    bool there = which != 1 || g_has_open;
+    int which = strcmp(path->data, "meshes/roadworks_beer_open.mesh") == 0 ? 1 : strcmp(path->data, "meshes/equipment_handitem_smg_ammo.mesh") == 0 ? 2 : strcmp(path->data, "meshes/equipment_handitem_c4_detonator.mesh") == 0 ? 3 : strcmp(path->data, "meshes/roadworks_beer_pack_hand.mesh") == 0 ? 4 : 0;
+    bool there = which == 4 ? g_has_pack : which != 1 || g_has_open;
     memset(g_mesh_data[which], 0, sizeof(g_mesh_data[which]));
     g_mesh_data[which][0] = there;
     g_mesh_data[which][0x10] = there;
-    static const double kFlare[3] = {0.065, 0.18, 0.12}, kSmg[3] = {0.078, 0.242, 0.031}, kCan14[3] = {0.066, 0.066, 0.157}, kCan38[3] = {0.097, 0.165, 0.076}, kPack14[3] = {0.125, 0.182, 0.190}, kDetonator[3] = {0.116, 0.030, 0.252}, kMeter[3] = {0.037, 0.061, 0.190};
+    static const double kFlare[3] = {0.065, 0.18, 0.12}, kSmg[3] = {0.078, 0.242, 0.031}, kCan14[3] = {0.066, 0.066, 0.157}, kCan38[3] = {0.097, 0.165, 0.076}, kPack14[3] = {0.182, 0.126, 0.223}, kDetonator[3] = {0.116, 0.030, 0.252}, kMeter[3] = {0.037, 0.061, 0.190};
     const double* wide = which == 3 ? (g_has_meter ? kMeter : kDetonator) : which == 0 && g_has_pack ? kPack14 : which == 2 ? (g_can == 38 ? kCan38 : kSmg) : (g_can == 14 ? kCan14 : kFlare);
     double box[6];
     for (int i = 0; i < 3; ++i) box[i] = -0.01 * (i + 1), box[i + 3] = box[i] + wide[i];
@@ -170,6 +171,8 @@ static uintptr_t figure_stub(uint64_t, uint64_t who, uint64_t, uint64_t, uint64_
     memcpy(&picked, bag + 0x240, 4);
     memcpy(&g_drawn_id, bag + 0x24C + 0x1C * picked, 4);
     memcpy(&g_drawn_left, bag + 0x24C + 0x1C * picked + 8, 4);
+    if (last == reinterpret_cast<uint64_t>(g_shelf))
+        for (int i = 0; i < 2; ++i) g_fist_seen[i] = reinterpret_cast<const uint8_t*>(g_shelf)[(i ? 0x7BD0 : 0x1618) + 14 * 0xA8 + 5];
     return static_cast<uintptr_t>(last);
 }
 static uintptr_t pose_stub(void* who)
@@ -1345,21 +1348,78 @@ int wmain(int argc, wchar_t** argv)
                 bool kept_names = vanilla();
                 g_has_pack = g_has_meter = true;
                 pass(38, 1);
+                auto placed_at = [&](const float* want, int flags) {
+                    float now_at[7];
+                    memcpy(now_at, row14 + 0x54, sizeof(now_at));
+                    for (int i = 0; i < 7; ++i)
+                        if (std::fabs(now_at[i] - want[i]) > 1e-6f) return false;
+                    return row14[0xC4] == flags;
+                };
+                static const float kCarried[7] = {1.0f, 0.10f, -0.45f, 0.08f, 0.0f, 1.5707964f, 0.0f}, kCanned[7] = {1.0f, 0.0f, 0.015f, 0.3f, 0.0f, -0.3f, 0.1f};
+                bool carried = placed_at(kCarried, 2);
+                uint8_t* shelf = reinterpret_cast<uint8_t*>(g_shelf);
+                auto shape = [&](int side, int id) { return shelf + (side ? 0x7BD0 : 0x1618) + id * 0xA8; };
+                for (int side = 0; side < 2; ++side)
+                    for (int id : {9, 14}) memset(shape(side, id), id, 0xA8), shape(side, id)[0] = 1;
+                std::vector<uint8_t> body(0x5000, 0), bag(0x400, 0);
+                uint8_t* bag_at = bag.data();
+                memcpy(&body[0x258], &bag_at, sizeof(bag_at));
+                auto in_bag = [&](int id) { memcpy(&bag[0x24C], &id, 4); };
+                const double up = 0.5, c = std::cos(up), s = std::sin(up);
+                const float aim[9] = {1, 0, 0, 0, static_cast<float>(c), static_cast<float>(-s), 0, static_cast<float>(s), static_cast<float>(c)}, joint[3] = {-0.156f, 0.010f, 0.035f};
+                memcpy(&body[0x4520], aim, sizeof(aim));
+                memcpy(&body[0x45A8 + 48], joint, sizeof(joint));
+                auto pose = reinterpret_cast<uintptr_t (*)(void*)>(find("arm pose", 0x53E620));
+                auto figure = reinterpret_cast<uintptr_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(find("character drawing", 0x720D00));
+                auto model = reinterpret_cast<void** (*)(void*, const uint8_t*)>(find("held model", 0x7200F0));
+                auto fist = [&] {
+                    g_fist_seen[0] = g_fist_seen[1] = -1;
+                    figure(1, reinterpret_cast<uint64_t>(body.data()), 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, reinterpret_cast<uint64_t>(g_shelf));
+                    bool back = true;
+                    for (int side = 0; side < 2; ++side) back = back && shape(side, 14)[5] == 14 && shape(side, 9)[5] == 9;
+                    return back && g_fist_seen[0] == g_fist_seen[1] ? g_fist_seen[0] : -1;
+                };
+                auto hangs = [&] {
+                    HeldItem one{14, 0, 6};
+                    void** mesh = model(g_shelf, reinterpret_cast<const uint8_t*>(&one));
+                    return mesh != g_shelf + 0xDC + 14 && *mesh == g_mesh_refs[4];
+                };
+                in_bag(14);
+                pose(body.data());
+                float hand[3], kick[3];
+                memcpy(hand, &body[0x4514], 12);
+                memcpy(kick, &body[0x44D0], 12);
+                double low = hand[1] * c + hand[2] * s, ahead = -hand[1] * s + hand[2] * c, far_out = std::sqrt(hand[0] * hand[0] + low * low + ahead * ahead);
+                bool down = low < -0.40 && hand[0] > 0.08f && hand[0] < 0.11f && ahead > 0.06 && ahead < 0.09 && far_out < 0.4365 && std::fabs(kick[1] - up) < 1e-4 && kick[0] == 0.0f && kick[2] == 0.0f;
+                bool closed = fist() == 9 && hangs();
+                in_bag(13);
+                pose(body.data());
+                memcpy(kick, &body[0x44D0], 12);
+                bool let_go = kick[1] == 0.0f && fist() == 14;
+                in_bag(14);
                 bool on = reads(true) && strcmp(cases[4].buffer, "Beer 6 Pack") == 0 && strcmp(cases[5].buffer, "[$[action_equipment_use]] Put down") == 0 && strcmp(listed[4].buffer, "Beer 6 Pack") == 0 &&
                           strcmp(listed[5].buffer, "[$[action_equipment_use]] Put down") == 0 && strcmp(extra[0].buffer, "Breathalyzer") == 0 && strcmp(extra[1].buffer, "[$[action_equipment_use]] Test") == 0 &&
                           strcmp(own_name, "Breathalyzer") == 0 && strcmp(own_hint, "[$[action_equipment_use]] Test") == 0 && most() == 6;
                 g_has_pack = false;
                 pass(14, 1);
+                carried = carried && placed_at(kCanned, 2);
                 bool other = strcmp(cases[4].buffer, "Beer") == 0 && strcmp(listed[4].buffer, "Beer") == 0 && strcmp(extra[0].buffer, "Breathalyzer") == 0 && most() == most_was;
                 g_has_meter = false;
                 pass(38, 1);
+                carried = carried && placed_at(kRow14, 6);
                 kept_names = kept_names && vanilla();
                 g_has_pack = g_has_meter = true;
                 pass(38, 1);
                 pass(38, 0);
                 kept_names = kept_names && vanilla();
+                carried = carried && placed_at(kRow14, 6);
+                let_go = let_go && fist() == 14 && !hangs();
+                printf("beer: the 6 pack hangs straight down beside the leg when looking up: %s (%.2f %.2f %.2f, turned %.2f), the fist closes only while it is drawn: %s, and lets go: %s\n", down ? "yes" : "NO", hand[0], low, ahead, kick[1], closed ? "yes" : "NO", let_go ? "yes" : "NO");
+                smg = smg && down && closed && let_go;
                 g_has_pack = g_has_meter = false;
                 serve(38);
+                printf("beer: the 6 pack is carried by its handle in one hand, a can as before, and the item is the game's own again elsewhere: %s\n", carried ? "yes" : "NO");
+                smg = smg && carried;
                 printf("names: the 6 pack and the breathalyzer read right where the server has them: %s, beside the older beer: %s, and the game's own names stay elsewhere: %s (most in a pack %d)\n", on ? "yes" : "NO", other ? "yes" : "NO", kept_names ? "yes" : "NO", most_was);
                 smg = smg && on && other && kept_names;
                 for (int i = 0; i < 2; ++i) *extra[i].text = was[i];
@@ -2079,7 +2139,7 @@ int wmain(int argc, wchar_t** argv)
                     MeshPath flare{other, sizeof(other) - 1, sizeof(other)};
                     void* unused = nullptr;
                     g_loads = 0;
-                    pops = load(nullptr, nullptr, &flare, &unused) == 5 && g_loads == 1 && load_can() && g_loads == 3;
+                    pops = load(nullptr, nullptr, &flare, &unused) == 5 && g_loads == 1 && load_can() && g_loads == (kBeer == 14 ? 4 : 3);
                     pops = pops && shown(kBeer, 4) == 0 && shown(kBeer, 3) == 1 && shown(kBeer, 1) == 1 && shown(kBeer, 0) == 1 && shown(13, 3) == 0 && shown(kBeer == 14 ? 38 : 14, 3) == 0;
                     g_has_open = false;
                     pops = pops && load_can() && shown(kBeer, 2) == 0;

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.31
+
+- The 6 pack of beer is carried by its handle in one hand and hangs down beside the leg.
+
 ## 0.4.30
 
 - The 6 pack of beer and the breathalyzer have their own names and icons on servers that have them.
