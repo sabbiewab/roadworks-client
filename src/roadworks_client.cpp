@@ -19,9 +19,9 @@
 namespace {
 
 #ifdef ROADWORKS_CLIENT_BETA
-const char kVersion[] = "Roadworks Client Beta 0.4.29";
+const char kVersion[] = "Roadworks Client Beta 0.4.30";
 #else
-const char kVersion[] = "Roadworks Client 0.4.29";
+const char kVersion[] = "Roadworks Client 0.4.30";
 #endif
 
 const swml_api* g_api = nullptr;
@@ -154,7 +154,15 @@ std::atomic<bool> g_items{true};
 std::atomic<ULONGLONG> g_core_seen_ms{0};
 std::atomic<int> g_core_forced{-1};
 std::atomic<int32_t> g_beer_item{0};
-constexpr int32_t kBeerFlare = 14, kBeerSmg = 38;
+std::atomic<bool> g_pack_here{false}, g_meter_here{false};
+constexpr int32_t kBeerFlare = 14, kBeerSmg = 38, kMeter = 32, kPack = 1014;
+
+bool item_here(int32_t item)
+{
+    if (item == kPack) return g_pack_here.load(std::memory_order_relaxed);
+    if (item == kMeter) return g_meter_here.load(std::memory_order_relaxed);
+    return item == 0 || item == g_beer_item.load(std::memory_order_relaxed);
+}
 
 bool on_roadworks()
 {
@@ -874,6 +882,10 @@ Swap g_swaps[] = {
     {"[$[action_equipment_use]] Reload flaregun", "[$[action_equipment_use]] Drink", nullptr, kBeerFlare},
     {"SMG Ammo", "Beer", nullptr, kBeerSmg},
     {"[$[action_equipment_use]] Reload", "[$[action_equipment_use]] Drink", nullptr, kBeerSmg, true},
+    {"Flaregun Ammo", "Beer 6 Pack", nullptr, kPack},
+    {"[$[action_equipment_use]] Reload flaregun", "[$[action_equipment_use]] Put down", nullptr, kPack},
+    {"C-4 Detonator", "Breathalyzer", "C4 Detonator", kMeter},
+    {"[$[action_equipment_use]] Detonate", "[$[action_equipment_use]] Test", nullptr, kMeter},
 };
 bool g_ready = false;
 ULONGLONG g_tick_ms = 0;
@@ -977,7 +989,7 @@ void setup()
 void rows(uint8_t* table, size_t row)
 {
     for (Swap& s : g_swaps)
-        if (s.only == kBeerSmg) s.copy = reinterpret_cast<Copy*>(table + row * static_cast<size_t>(s.only) + (s.from[0] == '[' ? 0x20 : 0));
+        if (s.only == kBeerSmg || s.only == kMeter || s.only == kPack) s.copy = reinterpret_cast<Copy*>(table + row * static_cast<size_t>(s.only == kPack ? kBeerFlare : s.only) + (s.from[0] == '[' ? 0x20 : 0));
 }
 
 void apply(Swap& s, bool want)
@@ -1058,12 +1070,12 @@ void tick()
     if (now - g_tick_ms < 500) return;
     g_tick_ms = now;
     bool want = g_items.load(std::memory_order_relaxed) && on_roadworks();
-    int32_t beer = g_beer_item.load(std::memory_order_relaxed);
-    for (Swap& s : g_swaps) {
-        bool now_ours = want && (s.only == 0 || s.only == beer);
-        apply(s, now_ours);
-        apply_copy(s, now_ours);
-    }
+    for (bool ours : {false, true})
+        for (Swap& s : g_swaps) {
+            if ((want && item_here(s.only)) != ours) continue;
+            apply(s, ours);
+            apply_copy(s, ours);
+        }
 }
 
 }
@@ -1783,7 +1795,7 @@ constexpr size_t kSpot = 0x68, kEyeMoves = 0x44B4, kLens = 0x68, kClosest = 0x26
 constexpr float kCloser = 0.03f;
 constexpr double kOwnEyes = 1.0, kLensMs = 300.0, kEyesMs = 150.0;
 constexpr uint32_t kBothHands = 4;
-constexpr int32_t kSmgMost = 40;
+constexpr int32_t kSmgMost = 40, kPackMost = 6;
 constexpr double kNear = 2.0, kGoneMs = 2000.0, kLateMs = 700.0, kSettledMs = 600.0;
 
 using PoseFn = uintptr_t (*)(void*);
@@ -1803,8 +1815,8 @@ struct Can {
     double box[3];
 };
 
-const Can kCans[] = {{kBeerFlare, "meshes/equipment_handitem_flaregun_ammo.mesh", {0.065, 0.180, 0.120}}, {kBeerSmg, "meshes/equipment_handitem_smg_ammo.mesh", {0.078, 0.242, 0.031}}};
-constexpr size_t kCanCount = sizeof(kCans) / sizeof(kCans[0]);
+const Can kCans[] = {{kBeerFlare, "meshes/equipment_handitem_flaregun_ammo.mesh", {0.065, 0.180, 0.120}}, {kBeerSmg, "meshes/equipment_handitem_smg_ammo.mesh", {0.078, 0.242, 0.031}}, {kMeter, "meshes/equipment_handitem_c4_detonator.mesh", {0.116, 0.030, 0.252}}};
+constexpr size_t kCanCount = sizeof(kCans) / sizeof(kCans[0]), kBeerCount = 2;
 constexpr size_t kBox = 0x18;
 constexpr double kOtherBox = 0.004;
 
@@ -2114,7 +2126,8 @@ uintptr_t load_hook(void* meshes, void* files, const Path* path, void** out)
     size_t which = 0;
     while (which < kCanCount && !(path && path->data && path->len == strlen(kCans[which].path) && memcmp(path->data, kCans[which].path, path->len) == 0)) ++which;
     uintptr_t result = g_load(meshes, files, path, out);
-    if (which < kCanCount) {
+    if (which >= kBeerCount && which < kCanCount) g_shut[which].store(out, std::memory_order_release);
+    if (which < kBeerCount) {
         g_shut[which].store(nullptr, std::memory_order_release);
         g_open = nullptr;
         Path open{kOpenPath, sizeof(kOpenPath) - 1, sizeof(kOpenPath)};
@@ -2152,7 +2165,7 @@ bool other_model(size_t which)
 int32_t beer_here()
 {
     if (!g_load) return kBeerSmg;
-    for (size_t i = kCanCount; i-- > 0;)
+    for (size_t i = kBeerCount; i-- > 0;)
         if (other_model(i)) return kCans[i].item;
     return 0;
 }
@@ -2215,6 +2228,19 @@ void sip_near(const double* place, bool fresh)
 
 void grip(bool want);
 
+void pack_count(bool want)
+{
+    static bool counted = false;
+    if (want == counted) return;
+    int32_t from = want ? beer::kRounds : kPackMost, to = want ? kPackMost : beer::kRounds;
+    if (get<int32_t>(g_row + kMost) == from) {
+        memcpy(g_row + kMost, &to, sizeof(to));
+        counted = want;
+    } else if (!want) {
+        counted = false;
+    }
+}
+
 void count(bool want)
 {
     if (want == g_counted) return;
@@ -2236,7 +2262,11 @@ void tick()
         if (told != item) slog("beer: this server's beer is item %d", item);
         told = item;
     }
+    bool pack = item == kBeerSmg && g_load && other_model(0), meter = want && g_load && other_model(kBeerCount);
+    if (g_pack_here.exchange(pack, std::memory_order_relaxed) != pack && pack) slog("beer: this server has the 6 pack");
+    if (g_meter_here.exchange(meter, std::memory_order_relaxed) != meter && meter) slog("breathalyzer: this server has it");
     if (!g_row) return;
+    pack_count(pack);
     if (g_drank.exchange(false, std::memory_order_relaxed)) {
         static bool said = false;
         if (!said) slog("beer: a can is lifted to the mouth");
@@ -3371,6 +3401,8 @@ Slot* drawing_slot()
                                {{"item_whistle", &icons::knife}, {"item_c4", &icons::cone}, {kWheatTile, &icons::wheat}});
             slot->painter->add(ui + L"gameicons3\\atlas_gameicons3.txtr", ui + L"gameicons3\\atlas_gameicons3.xml", "beer icon in place of flaregun ammo", {{"item_flaregun_ammo", &icons::beer}}, kBeerFlare);
             slot->painter->add(ui + L"gameicons3\\atlas_gameicons3.txtr", ui + L"gameicons3\\atlas_gameicons3.xml", "beer icon in place of SMG ammo", {{"item_smg_ammo", &icons::beer}}, kBeerSmg);
+            slot->painter->add(ui + L"gameicons3\\atlas_gameicons3.txtr", ui + L"gameicons3\\atlas_gameicons3.xml", "6 pack icon in place of flaregun ammo", {{"item_flaregun_ammo", &icons::pack}}, kPack);
+            slot->painter->add(ui + L"gameicons3\\atlas_gameicons3.txtr", ui + L"gameicons3\\atlas_gameicons3.xml", "breathalyzer icon in place of the C4 detonator", {{"item_c4_detonator", &icons::meter}}, kMeter);
         }
         slot->context = current;
         slot->version = 0;
@@ -3548,7 +3580,7 @@ void on_present(void* hdc, void*)
     Slot* slot = drawing_slot();
     if (!slot) return;
     bool ours = g_items.load(std::memory_order_relaxed) && on_roadworks();
-    slot->painter->frame(ours, g_beer_item.load(std::memory_order_relaxed));
+    slot->painter->frame(ours, &item_here);
     draw_screen(hdc, slot, map_done);
     draw_beer(hdc, slot, ours);
 }

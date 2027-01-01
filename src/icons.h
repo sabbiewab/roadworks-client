@@ -71,6 +71,26 @@ inline bool beer(double x, double y)
     return side <= 16.9;
 }
 
+inline bool pack(double x, double y)
+{
+    double side = std::fabs(x - 32.0);
+    if (y >= 4.0 && y <= 22.0 && side <= 19.0) return y <= 9.0 || side >= 14.0;
+    if (y >= 41.5 && y <= 60.0) return side <= 29.0;
+    if (y < 17.5 || y > 39.0) return false;
+    double can = std::fabs(std::fmod(x - 3.0, 19.6667) - 9.3333);
+    if (x < 3.0 || x > 61.0) return false;
+    if (y < 20.5) return can <= 5.5;
+    return can <= 8.3 && y >= 22.5;
+}
+
+inline bool meter(double x, double y)
+{
+    double side = std::fabs(x - 32.0);
+    if (y >= 2.0 && y <= 13.0) return side <= 3.0;
+    if (y >= 15.0 && y <= 40.0) return side <= 15.0 && !(side <= 10.5 && y >= 19.0 && y <= 30.0) && !(y >= 33.0 && y <= 37.0 && side >= 4.0 && side <= 9.5);
+    return y > 40.0 && y <= 62.0 && side <= 8.5;
+}
+
 inline int cover(Shape shape, int px, int py, int w, int h)
 {
     int hit = 0;
@@ -345,7 +365,7 @@ public:
         return false;
     }
 
-    void frame(bool want, int item = 0)
+    void frame(bool want, bool (*here)(int32_t) = nullptr)
     {
         if (dead_ || targets_.empty()) return;
         if (want && !wanted_) next_ = 1, rest_until_ = 0;
@@ -369,16 +389,17 @@ public:
         ULONGLONG now = GetTickCount64();
         for (Target& t : targets_) {
             if (!t.texture) continue;
-            if (now - t.checked_ms > 10000) {
+            if (now - t.checked_ms > 10000 && !covered(t)) {
                 t.checked_ms = now;
                 if (!still_there(t)) {
                     t.texture = 0, t.painted = false;
                     continue;
                 }
             }
-            bool mine = want && (t.only == 0 || t.only == item);
-            if (mine != t.painted) paint(t, mine);
+            if (t.painted && !(want && shown(t, here))) paint(t, false);
         }
+        for (Target& t : targets_)
+            if (t.texture && !t.painted && want && shown(t, here)) paint(t, true);
         if (want && missing && now >= rest_until_) {
             bool fetched = false;
             for (int i = 0; i < 64 && !fetched; ++i) {
@@ -418,6 +439,8 @@ private:
         ULONGLONG checked_ms = 0;
         bool told = false;
     };
+
+    static bool shown(const Target& t, bool (*here)(int32_t)) { return t.only == 0 || (here && here(t.only)); }
 
     std::vector<Target> targets_;
     std::vector<uint8_t> scratch_;
@@ -490,6 +513,13 @@ private:
             note("the game's sheet with the %s is found", t.what);
         }
         return true;
+    }
+
+    bool covered(const Target& t) const
+    {
+        for (const Target& o : targets_)
+            if (&o != &t && o.painted && o.texture == t.texture && o.sheet.patches[0].bx == t.sheet.patches[0].bx && o.sheet.patches[0].by == t.sheet.patches[0].by) return true;
+        return false;
     }
 
     bool still_there(Target& t)

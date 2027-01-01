@@ -98,25 +98,26 @@ static std::vector<float> through(drunk::Sound& sound, double hz, double level, 
 static const float kRow14[] = {0.0f, 0.12f, 0.05f, 0.3f, 0.0f, -0.2f, 0.0f};
 static const float kRow38[] = {1.0f, 0.0f, 0.0f, 0.3f, -0.2f, -0.5f, 0.0f};
 static int g_can = 14, g_row = 14;
+static bool g_has_pack = false, g_has_meter = false;
 struct MeshPath {
     const char* data;
     uint32_t len, cap;
 };
 static bool g_has_open = true;
 static int g_loads = 0;
-static uint8_t g_mesh_data[3][0x58];
-static void* g_mesh_refs[3][2];
+static uint8_t g_mesh_data[4][0x58];
+static void* g_mesh_refs[4][2];
 static void* g_shelf[0x300];
 static uintptr_t load_stub(void*, void*, const MeshPath* path, void** out)
 {
     ++g_loads;
-    int which = strcmp(path->data, "meshes/roadworks_beer_open.mesh") == 0 ? 1 : strcmp(path->data, "meshes/equipment_handitem_smg_ammo.mesh") == 0 ? 2 : 0;
+    int which = strcmp(path->data, "meshes/roadworks_beer_open.mesh") == 0 ? 1 : strcmp(path->data, "meshes/equipment_handitem_smg_ammo.mesh") == 0 ? 2 : strcmp(path->data, "meshes/equipment_handitem_c4_detonator.mesh") == 0 ? 3 : 0;
     bool there = which != 1 || g_has_open;
     memset(g_mesh_data[which], 0, sizeof(g_mesh_data[which]));
     g_mesh_data[which][0] = there;
     g_mesh_data[which][0x10] = there;
-    static const double kFlare[3] = {0.065, 0.18, 0.12}, kSmg[3] = {0.078, 0.242, 0.031}, kCan14[3] = {0.066, 0.066, 0.157}, kCan38[3] = {0.097, 0.165, 0.076};
-    const double* wide = which == 2 ? (g_can == 38 ? kCan38 : kSmg) : (g_can == 14 ? kCan14 : kFlare);
+    static const double kFlare[3] = {0.065, 0.18, 0.12}, kSmg[3] = {0.078, 0.242, 0.031}, kCan14[3] = {0.066, 0.066, 0.157}, kCan38[3] = {0.097, 0.165, 0.076}, kPack14[3] = {0.125, 0.182, 0.190}, kDetonator[3] = {0.116, 0.030, 0.252}, kMeter[3] = {0.037, 0.061, 0.190};
+    const double* wide = which == 3 ? (g_has_meter ? kMeter : kDetonator) : which == 0 && g_has_pack ? kPack14 : which == 2 ? (g_can == 38 ? kCan38 : kSmg) : (g_can == 14 ? kCan14 : kFlare);
     double box[6];
     for (int i = 0; i < 3; ++i) box[i] = -0.01 * (i + 1), box[i + 3] = box[i] + wide[i];
     memcpy(g_mesh_data[which] + 0x18, box, sizeof(box));
@@ -832,9 +833,9 @@ int wmain(int argc, wchar_t** argv)
         for (const Hooked& h : g_hooks) {
             if (h.what != "model loader") continue;
             auto load = reinterpret_cast<uintptr_t (*)(void*, void*, const MeshPath*, void**)>(h.detour);
-            for (const char* name : {"meshes/equipment_handitem_flaregun_ammo.mesh", "meshes/equipment_handitem_smg_ammo.mesh"}) {
+            for (const char* name : {"meshes/equipment_handitem_flaregun_ammo.mesh", "meshes/equipment_handitem_smg_ammo.mesh", "meshes/equipment_handitem_c4_detonator.mesh"}) {
                 MeshPath path{name, static_cast<uint32_t>(strlen(name)), static_cast<uint32_t>(strlen(name)) + 1};
-                load(nullptr, nullptr, &path, g_shelf + 0xDC + (strstr(name, "smg") ? 38 : 14));
+                load(nullptr, nullptr, &path, g_shelf + 0xDC + (strstr(name, "smg") ? 38 : strstr(name, "c4") ? 32 : 14));
             }
         }
     };
@@ -1313,6 +1314,59 @@ int wmain(int argc, wchar_t** argv)
             smg = smg && reads(false) && strcmp(cases[4].buffer, "Beer") == 0;
             pass(38, 1);
             smg = smg && reads(true) && strcmp(cases[4].buffer, "Flaregun Ammo") == 0 && strcmp(cases[5].buffer, cases[5].from) == 0 && strcmp(cases[0].buffer, "Traffic Cone") == 0;
+            {
+                Case extra[2] = {{"C-4 Detonator", "Breathalyzer", 0x7A6, "", nullptr}, {"[$[action_equipment_use]] Detonate", "[$[action_equipment_use]] Test", 0x7DB, "", nullptr}};
+                GameText was[2];
+                for (int i = 0; i < 2; ++i) {
+                    Case& c = extra[i];
+                    c.text = reinterpret_cast<GameText*>(image + 0xDDEA10 + static_cast<size_t>(c.id) * 24);
+                    DWORD old = 0;
+                    VirtualProtect(c.text, 24, PAGE_WRITECOPY, &old);
+                    was[i] = *c.text;
+                    strcpy_s(c.buffer, c.from);
+                    *c.text = GameText{find_text(c.from), c.buffer, static_cast<uint32_t>(strlen(c.from)), static_cast<uint32_t>(strlen(c.from)) + 1};
+                }
+                uint8_t* row32 = image + 0xDC9F10 + 32 * 200;
+                uint8_t* row14 = image + 0xDC9F10 + 14 * 200;
+                DWORD old = 0;
+                VirtualProtect(row32, 200, PAGE_WRITECOPY, &old);
+                GameCopy before[2] = {*reinterpret_cast<GameCopy*>(row32), *reinterpret_cast<GameCopy*>(row32 + 0x20)};
+                char own_name[64] = "C4 Detonator", own_hint[64] = "[$[action_equipment_use]] Detonate";
+                *reinterpret_cast<GameCopy*>(row32) = GameCopy{own_name, 12, 13};
+                *reinterpret_cast<GameCopy*>(row32 + 0x20) = GameCopy{own_hint, static_cast<uint32_t>(strlen(own_hint)), 64};
+                auto most = [&] { int32_t n; memcpy(&n, row14 + 0x40, 4); return n; };
+                const int32_t four = 4, before_most = most();
+                memcpy(row14 + 0x40, &four, 4);
+                int32_t most_was = most();
+                auto vanilla = [&] {
+                    return strcmp(extra[0].buffer, extra[0].from) == 0 && strcmp(extra[1].buffer, extra[1].from) == 0 && strcmp(own_name, "C4 Detonator") == 0 && strcmp(own_hint, extra[1].from) == 0 &&
+                           strcmp(cases[4].buffer, "Flaregun Ammo") == 0 && strcmp(listed[4].buffer, "Flaregun Ammo") == 0 && most() == most_was;
+                };
+                bool kept_names = vanilla();
+                g_has_pack = g_has_meter = true;
+                pass(38, 1);
+                bool on = reads(true) && strcmp(cases[4].buffer, "Beer 6 Pack") == 0 && strcmp(cases[5].buffer, "[$[action_equipment_use]] Put down") == 0 && strcmp(listed[4].buffer, "Beer 6 Pack") == 0 &&
+                          strcmp(listed[5].buffer, "[$[action_equipment_use]] Put down") == 0 && strcmp(extra[0].buffer, "Breathalyzer") == 0 && strcmp(extra[1].buffer, "[$[action_equipment_use]] Test") == 0 &&
+                          strcmp(own_name, "Breathalyzer") == 0 && strcmp(own_hint, "[$[action_equipment_use]] Test") == 0 && most() == 6;
+                g_has_pack = false;
+                pass(14, 1);
+                bool other = strcmp(cases[4].buffer, "Beer") == 0 && strcmp(listed[4].buffer, "Beer") == 0 && strcmp(extra[0].buffer, "Breathalyzer") == 0 && most() == most_was;
+                g_has_meter = false;
+                pass(38, 1);
+                kept_names = kept_names && vanilla();
+                g_has_pack = g_has_meter = true;
+                pass(38, 1);
+                pass(38, 0);
+                kept_names = kept_names && vanilla();
+                g_has_pack = g_has_meter = false;
+                serve(38);
+                printf("names: the 6 pack and the breathalyzer read right where the server has them: %s, beside the older beer: %s, and the game's own names stay elsewhere: %s (most in a pack %d)\n", on ? "yes" : "NO", other ? "yes" : "NO", kept_names ? "yes" : "NO", most_was);
+                smg = smg && on && other && kept_names;
+                for (int i = 0; i < 2; ++i) *extra[i].text = was[i];
+                memcpy(row14 + 0x40, &before_most, 4);
+                *reinterpret_cast<GameCopy*>(row32) = before[0];
+                *reinterpret_cast<GameCopy*>(row32 + 0x20) = before[1];
+            }
             pass(0, 1);
             smg = smg && reads(false) && strcmp(cases[4].buffer, "Flaregun Ammo") == 0 && strcmp(cases[0].buffer, "Traffic Cone") == 0;
             pass(38, 1);
@@ -1679,6 +1733,17 @@ int wmain(int argc, wchar_t** argv)
             for (int i = 0; i < 3; ++i) g_present(window.dc, nullptr);
             std::vector<uint8_t> items_smg = texels(items, 0);
             bool moved = alpha(items_smg, 1024, 508 + 32, 220 + 21) > 200 && alpha(items_smg, 1024, 508 + 3, 220 + 3) < 30 && outside(items_before, items_smg, {292, 292, 580, 148, 220, 220, 508, 220}) == 0;
+            g_has_pack = g_has_meter = true;
+            serve(38);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            for (int i = 0; i < 3; ++i) g_present(window.dc, nullptr);
+            std::vector<uint8_t> items_more = texels(items, 0);
+            picture(items_more, 1024, 72, 72, 648, 364, L"icons_more.bmp");
+            bool more = alpha(items_more, 1024, 76 + 32, 76 + 14) > 200 && alpha(items_more, 1024, 76 + 32, 76 + 49) < 30 && alpha(items_more, 1024, 508 + 32, 148 + 9) > 200 && alpha(items_more, 1024, 508 + 32, 148 + 39) < 30 &&
+                        outside(items_before, items_more, {292, 292, 580, 148, 220, 220, 508, 220, 76, 76, 508, 148}) == 0;
+            g_has_pack = g_has_meter = false;
+            printf("icons: the 6 pack and the breathalyzer have their own where the server has them: %s\n", more ? "yes" : "NO");
+            moved = moved && more;
             serve(14);
             hook(state.data(), nullptr, nullptr, nullptr, nullptr);
             printf("icons: where SMG ammo is the beer its icon is the can and flaregun ammo has its own again: %s\n", moved ? "yes" : "NO");

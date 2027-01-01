@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.30
+
+- The 6 pack of beer and the breathalyzer have their own names and icons on servers that have them.
+
 ## 0.4.29
 
 - Each sip of beer takes a minute to wear off.
