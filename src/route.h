@@ -94,6 +94,10 @@ constexpr double kBoreStep = 8.0;
 constexpr double kBoreHalf = 3.0;
 constexpr double kTwinHalf = 4.0;
 constexpr double kMouthClear = 12.0;
+constexpr double kInsideNear = 9.0;
+constexpr double kInsideUnder = 1.5;
+constexpr double kInsideOver = 5.5;
+constexpr double kInsideLow = 3.0;
 constexpr size_t kUnderLeast = 4;
 constexpr double kUnderOff = 11.0;
 constexpr int kUnderHole = 6;
@@ -806,6 +810,18 @@ public:
                 weight_[id] = kRoofedWeight;
             }
         }
+        for (Jump& jump : jumps_) {
+            double last = y_[static_cast<size_t>(jump.a)];
+            for (size_t k = 0; k + 1 < jump.line.size(); k += 2) {
+                ys.clear();
+                heights(jump.line[k] + 0.03, jump.line[k + 1] + 0.03, ys);
+                double best = NAN;
+                for (float h : ys)
+                    if (!std::isfinite(best) || std::fabs(h - last) < std::fabs(best - last)) best = h;
+                if (std::isfinite(best) && (!std::isfinite(last) || std::fabs(best - last) < kInsideLow)) last = best;
+                jump.floor.push_back(static_cast<float>(last));
+            }
+        }
         open_tunnels();
         for (size_t id = 0; id < n; ++id)
             if (shut_[id]) ++closed_;
@@ -1222,12 +1238,52 @@ public:
                 if (total < best) best = total, s = a.second.first, d = b->second.first;
             }
         }
-        if (s < 0) return false;
         std::vector<int> nodes;
-        if (!path(s, d, nodes)) return false;
+        double left_x = 0, left_z = 0, leave_x = 0, leave_z = 0;
+        bool within = false;
+        size_t part_way = 0;
+        double at_x = 0, at_z = 0;
+        int32_t bored = inside(px, py, pz, part_way, at_x, at_z);
+        if (bored >= 0) {
+            const Jump& jump = jumps_[static_cast<size_t>(bored)];
+            double least = 1e30;
+            bool forth = true;
+            for (int way = 0; way < (jump.one ? 1 : 2); ++way) {
+                int out = way == 0 ? jump.b : jump.a;
+                auto b = onto.find(part_[static_cast<size_t>(out)]);
+                std::vector<int> tried;
+                if (b == onto.end() || shut_[static_cast<size_t>(out)] == 1 || !path(out, b->second.first, tried)) continue;
+                double ahead = 0, x = at_x, z = at_z;
+                size_t points = jump.line.size() / 2;
+                for (size_t n = way == 0 ? points - part_way - 1 : part_way + 1; n-- > 0;) {
+                    size_t k = way == 0 ? points - 1 - n : n;
+                    ahead += std::hypot(jump.line[k * 2] - x, jump.line[k * 2 + 1] - z);
+                    x = jump.line[k * 2], z = jump.line[k * 2 + 1];
+                }
+                double total = ahead * pace_[static_cast<size_t>(out)] + cost_[static_cast<size_t>(tried.back())];
+                if (total >= least) continue;
+                least = total, forth = way == 0, within = true;
+                nodes = std::move(tried);
+            }
+            if (within) {
+                float wide = static_cast<float>(jump.one ? kTwinHalf : kBoreHalf);
+                size_t points = jump.line.size() / 2;
+                xz.insert(xz.end(), {static_cast<float>(at_x), static_cast<float>(at_z)});
+                half.push_back(wide);
+                if (forth) {
+                    for (size_t k = part_way + 1; k < points; ++k) xz.insert(xz.end(), {jump.line[k * 2], jump.line[k * 2 + 1]}), half.push_back(wide);
+                } else {
+                    for (size_t k = part_way + 1; k-- > 0;) xz.insert(xz.end(), {jump.line[k * 2], jump.line[k * 2 + 1]}), half.push_back(wide);
+                }
+                size_t last = forth ? points - 1 : 0, last_but = forth ? points - 2 : 1;
+                left_x = jump.line[last * 2], left_z = jump.line[last * 2 + 1];
+                double away = std::hypot(left_x - jump.line[last_but * 2], left_z - jump.line[last_but * 2 + 1]);
+                leave_x = away > 0 ? (left_x - jump.line[last_but * 2]) / away : 0.0, leave_z = away > 0 ? (left_z - jump.line[last_but * 2 + 1]) / away : 0.0;
+            }
+        }
+        if (!within && (s < 0 || !path(s, d, nodes))) return false;
         if (through) *through = nodes;
         std::vector<int> run;
-        double left_x = 0, left_z = 0, leave_x = 0, leave_z = 0;
         for (size_t i = 0; i < nodes.size(); ++i) {
             run.push_back(nodes[i]);
             int32_t hop = i + 1 < nodes.size() && !jump_.empty() ? jump_[static_cast<size_t>(nodes[i])] : -1;
@@ -1261,7 +1317,7 @@ public:
         size_t before = half.size();
         trace(run, xz, half);
         clear_mouth(xz, half, before, left_x, left_z, leave_x, leave_z);
-        if (xz.size() >= 2 && !beside(px, pz, true) && std::hypot(px - xz[0], pz - xz[1]) > kLeadFrom) {
+        if (!within && xz.size() >= 2 && !beside(px, pz, true) && std::hypot(px - xz[0], pz - xz[1]) > kLeadFrom) {
             xz.insert(xz.begin(), {static_cast<float>(px), static_cast<float>(pz)});
             half.insert(half.begin(), static_cast<float>(kLeadHalf));
         }
@@ -1270,6 +1326,40 @@ public:
             half.push_back(static_cast<float>(kLeadHalf));
         }
         return true;
+    }
+
+    int32_t inside(double x, double y, double z, size_t& part_way, double& at_x, double& at_z) const
+    {
+        int32_t best = -1;
+        double least = kInsideNear;
+        for (size_t i = 0; i < jumps_.size(); ++i) {
+            const Jump& jump = jumps_[i];
+            for (size_t k = 0; k + 3 < jump.line.size(); k += 2) {
+                double ax = jump.line[k], az = jump.line[k + 1], dx = jump.line[k + 2] - ax, dz = jump.line[k + 3] - az, d = dx * dx + dz * dz;
+                double t = d > 0 ? ((x - ax) * dx + (z - az) * dz) / d : 0.0;
+                if ((k == 0 && t < 0.0) || (k + 5 >= jump.line.size() && t > 1.0)) continue;
+                t = std::clamp(t, 0.0, 1.0);
+                double away = std::hypot(x - (ax + t * dx), z - (az + t * dz));
+                if (away >= least) continue;
+                least = away, best = static_cast<int32_t>(i), part_way = k / 2, at_x = ax + t * dx, at_z = az + t * dz;
+            }
+        }
+        if (best < 0 || !std::isfinite(y)) return best;
+        const Jump& jump = jumps_[static_cast<size_t>(best)];
+        double floor = part_way < jump.floor.size() ? jump.floor[part_way] : NAN;
+        if (!std::isfinite(floor)) return best;
+        if (y < floor - kInsideLow || y > floor + kInsideOver) return -1;
+        int cx = static_cast<int>(std::floor(x / kCell)), cz = static_cast<int>(std::floor(z / kCell));
+        for (int gz = cz - 2; gz <= cz + 2; ++gz)
+            for (int gx = cx - 2; gx <= cx + 2; ++gx) {
+                auto found = index_.find(key(gx, gz));
+                if (found == index_.end() || !mask_[static_cast<size_t>(found->second)] || std::hypot((gx + 0.5) * kCell - x, (gz + 0.5) * kCell - z) > kLeadFrom) continue;
+                for (int l = 0; l < count_[static_cast<size_t>(found->second)]; ++l) {
+                    double road = y_[static_cast<size_t>(found->second + l)];
+                    if (std::isfinite(road) && road > floor + kLevelGap && y > road - kInsideUnder) return -1;
+                }
+            }
+        return best;
     }
 
 private:
@@ -1299,6 +1389,7 @@ private:
         float metres;
         std::vector<float> line;
         bool one = false;
+        std::vector<float> floor;
     };
 
     struct Stroke {
@@ -1547,7 +1638,7 @@ private:
             int32_t b = mouth(line[n - 2], line[n - 1], ox, oz);
             if (one && a >= 0 && b >= 0) a += count_[static_cast<size_t>(a)] - 1, b += count_[static_cast<size_t>(b)] - 1;
             if (a < 0 || b < 0 || a == b || jump_[static_cast<size_t>(a)] >= 0 || jump_[static_cast<size_t>(b)] >= 0) continue;
-            Jump jump{a, b, 0.0f, {}, one};
+            Jump jump{a, b, 0.0f, {}, one, {}};
             double metres = std::hypot((gx_[a] + 0.5) * kCell - line[0], (gz_[a] + 0.5) * kCell - line[1]) + std::hypot((gx_[b] + 0.5) * kCell - line[n - 2], (gz_[b] + 0.5) * kCell - line[n - 1]);
             jump.line.insert(jump.line.end(), {static_cast<float>(line[0]), static_cast<float>(line[1])});
             for (size_t i = 2; i + 1 < n; i += 2) {

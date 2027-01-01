@@ -19,9 +19,9 @@
 namespace {
 
 #ifdef ROADWORKS_CLIENT_BETA
-const char kVersion[] = "Roadworks Client Beta 0.4.26";
+const char kVersion[] = "Roadworks Client Beta 0.4.27";
 #else
-const char kVersion[] = "Roadworks Client 0.4.26";
+const char kVersion[] = "Roadworks Client 0.4.27";
 #endif
 
 const swml_api* g_api = nullptr;

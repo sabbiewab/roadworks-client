@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.27
+
+- In a tunnel the route goes on along the tunnel. It started on the road above it before and led you off the highway.
+
 ## 0.4.26
 
 - The route line is straight where a road goes under or over another one.

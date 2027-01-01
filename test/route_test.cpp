@@ -247,6 +247,9 @@ int wmain(int argc, wchar_t** argv)
             found = tunnel.find(10, 0, 0, 490, 0, xz, half);
             printf("  two roads with a 100 m tunnel between: %zu tunnels linked, a route of %.0f m\n", tunnel.bores_linked(), length(xz));
             check("a route goes through a tunnel the map draws as two thin lines", !before && found && tunnel.bores_linked() == 1 && length(xz) > 465 && length(xz) < 500);
+            bool ahead = tunnel.find(270, 0, 1, 490, 0, xz, half) && std::fabs(xz[0] - 270.0f) < 1.0f && length(xz) > 205 && length(xz) < 230 && half.size() == xz.size() / 2;
+            bool behind = tunnel.find(270, 0, 1, 10, 0, xz, half) && std::fabs(xz[0] - 270.0f) < 1.0f && length(xz) > 245 && length(xz) < 270 && half.size() == xz.size() / 2;
+            check("a route that starts inside a tunnel goes on along it, either way", ahead && behind);
         }
         {
             std::vector<Tile> stack(1);
@@ -320,6 +323,18 @@ int wmain(int argc, wchar_t** argv)
             house.build(wide, flat);
             check("a wide road goes through its tunnel, and not through a building as wide", driven && road.bores_linked() == 1 && house.bores_linked() == 0);
             check("nobody is sent through a highway tunnel against the traffic", !wrong);
+            route::Ground deep;
+            slab(deep, -10, -14, 200, 14, 5, 5, true);
+            slab(deep, 320, -14, 530, 14, 5, 5, true);
+            slab(deep, 250, -90, 270, 90, 16, 16, true);
+            route::Graph below;
+            below.build(twin, deep);
+            bool sent_east = below.find(262, 6, -7, 510, -8, xz, half) && std::fabs(xz[0] - 262.0f) < 1.0f && length(xz) > 230 && length(xz) < 262;
+            bool sent_west = below.find(262, 6, 9, 10, 8, xz, half) && std::fabs(xz[0] - 262.0f) < 1.0f && length(xz) > 235 && length(xz) < 268;
+            bool member = below.find(262, NAN, -7, 510, -8, xz, half) && std::fabs(xz[0] - 262.0f) < 1.0f && length(xz) < 262;
+            bool above = below.find(260, 17, -7, 260, 76, xz, half) && length(xz) > 70 && length(xz) < 95;
+            printf("  inside a highway tunnel with a road over it: east %d, west %d, a party member %d, on the road above %d\n", sent_east, sent_west, member, above);
+            check("a route that starts in a highway tunnel stays in it, and one on the road above stays there", below.bores_linked() == 2 && sent_east && sent_west && member && above);
         }
         found = graph.find(150, 31, 11425, 300, 11430, xz, half);
         check("a route from inside a house goes straight to a street", found && xz.size() >= 4 && xz[1] == 11425.0f && std::fabs(xz[3] - 11400.0f) < 6);
