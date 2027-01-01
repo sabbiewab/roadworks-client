@@ -19,9 +19,9 @@
 namespace {
 
 #ifdef ROADWORKS_CLIENT_BETA
-const char kVersion[] = "Roadworks Client Beta 0.4.28";
+const char kVersion[] = "Roadworks Client Beta 0.4.29";
 #else
-const char kVersion[] = "Roadworks Client 0.4.28";
+const char kVersion[] = "Roadworks Client 0.4.29";
 #endif
 
 const swml_api* g_api = nullptr;
@@ -1076,7 +1076,7 @@ namespace beer {
 
 const int32_t kRounds = 4;
 const uint32_t kSlots = 11;
-const double kFine = 1.0, kFull = 6.0, kMost = 12.0, kSoberMs = 40000.0;
+const double kFine = 1.0, kFull = 6.0, kMost = 12.0, kSoberMs = 60000.0;
 const ULONGLONG kSipMs = 1000;
 const ULONGLONG kTakenMs = 3000, kStackedMs = 1500;
 

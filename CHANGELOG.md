@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.29
+
+- Each sip of beer takes a minute to wear off.
+
 ## 0.4.28
 
 - You stay drunk twice as long.
