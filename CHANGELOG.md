@@ -1,8 +1,9 @@
 # Changelog
 
-## 0.4.31
+## 0.4.32
 
-- The 6 pack of beer is carried by its handle in one hand and hangs down beside the leg.
+- The 6 pack of beer shows its six cans as smaller dots on one line in the hotbar.
+- The 6 pack is carried with both hands.
 
 ## 0.4.30
 

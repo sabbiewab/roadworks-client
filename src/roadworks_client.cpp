@@ -19,9 +19,9 @@
 namespace {
 
 #ifdef ROADWORKS_CLIENT_BETA
-const char kVersion[] = "Roadworks Client Beta 0.4.31";
+const char kVersion[] = "Roadworks Client Beta 0.4.32";
 #else
-const char kVersion[] = "Roadworks Client 0.4.31";
+const char kVersion[] = "Roadworks Client 0.4.32";
 #endif
 
 const swml_api* g_api = nullptr;
@@ -1192,6 +1192,7 @@ struct Name {
 
 using SlotFn = void* (*)(void*, void*, uint32_t, const Item*);
 using IconFn = Name* (*)(Name*, uint32_t, uint32_t);
+using WidenFn = void (*)(void*, void*, float);
 
 const char kSlot[] =
     "48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 B8 48 81 EC 08 01 00 00 0F 29 70 A8 0F 29 78 98 44 0F 29 40 88 44 0F 29 88 78 FF FF FF 44 0F 29 "
@@ -1202,11 +1203,46 @@ const char kIcon[] =
 const int32_t kOreItem = 28;
 const int32_t kCrop = 11;
 const char kTile[] = "item_ap_ammo";
+const char kWiden[] = "F3 0F 10 41 10 0F 2E C2 7A 02 74 0F F3 0F 5F 51 14 F3 0F 11 51 10 E9 95 00 00 00 C3";
+constexpr size_t kPlaces = 0x80, kDots = 0xA0, kDotAt = 0x08, kDotWide = 0x10, kWidenAt = 0x128;
+constexpr uint32_t kDotCount = 8, kRowOfGame = 4, kSix = 6;
+constexpr float kDotLeft = 0.0075f, kDotTop = -0.01f, kDotStep = 0.032f, kDotWidth = 0.03f, kSixStep = 0.0216f, kSixWidth = 0.018f;
 
 SlotFn g_slot = nullptr;
 IconFn g_icon = nullptr;
+std::atomic<WidenFn> g_widen{nullptr};
 std::atomic<const Item*> g_item{nullptr};
 std::atomic<bool> g_said{false};
+
+bool near_to(float a, float b) { return std::fabs(a - b) < 0.0002f; }
+
+bool line_up(void* bar, void* owner, uint32_t slot, bool six)
+{
+    WidenFn widen = g_widen.load(std::memory_order_relaxed);
+    if (!widen || !bar || !owner || slot < 1 || slot > 10) return false;
+    __try {
+        uint8_t* place = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(bar) + kPlaces + slot * 8);
+        if (!place) return false;
+        uint8_t* dots[kDotCount];
+        memcpy(dots, place + kDots, sizeof(dots));
+        for (uint8_t* dot : dots)
+            if (!dot || *reinterpret_cast<WidenFn*>(*reinterpret_cast<uint8_t**>(dot) + kWidenAt) != widen) return false;
+        float second;
+        memcpy(&second, dots[1] + kDotAt, sizeof(second));
+        bool game = near_to(second, kDotLeft + kDotStep), ours = near_to(second, kDotLeft + kSixStep);
+        if (six ? !game : !ours) return six && ours;
+        for (uint32_t i = 0; i < kDotCount; ++i) {
+            bool small = six && i < kSix;
+            float at[2] = {kDotLeft + (small ? i * kSixStep : (i % kRowOfGame) * kDotStep), kDotTop - (small ? 0.0f : (i / kRowOfGame) * kDotStep)};
+            memcpy(dots[i] + kDotAt, at, sizeof(at));
+            widen(dots[i], owner, small ? kSixWidth : kDotWidth);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_widen.store(nullptr, std::memory_order_relaxed);
+        return false;
+    }
+}
 
 void* slot_hook(void* bar, void* owner, uint32_t slot, const Item* item)
 {
@@ -1214,6 +1250,11 @@ void* slot_hook(void* bar, void* owner, uint32_t slot, const Item* item)
     g_item.store(item, std::memory_order_relaxed);
     void* result = g_slot(bar, owner, slot, item);
     g_item.store(nullptr, std::memory_order_relaxed);
+    bool six = item && item->id == kBeerFlare && item_here(kPack);
+    if (line_up(bar, owner, slot, six) && six) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) slog("icons: the 6 pack shows its six cans on one line");
+    }
     return result;
 }
 
@@ -1234,6 +1275,8 @@ Name* icon_hook(Name* out, uint32_t id, uint32_t slot)
 void setup(const uint8_t* begin, const uint8_t* end)
 {
     const uint8_t* slot = find_once(begin, end, kSlot);
+    g_widen.store(reinterpret_cast<WidenFn>(const_cast<uint8_t*>(find_once(begin, end, kWiden))), std::memory_order_relaxed);
+    if (!g_widen.load(std::memory_order_relaxed)) slog("icons: the game's dots weren't found, so a 6 pack shows four and two");
     const uint8_t* icon = slot ? call_after(slot, slot + 0x100, begin, end, kIconCall) : nullptr;
     if (!slot || !icon || !starts_with(icon, end, kIcon)) {
         slog("icons: the game's inventory code wasn't found, so wheat keeps the game's own icon in the inventory");
@@ -1783,13 +1826,11 @@ const char kPoleCode[] = "F2 44 0F 11 87 C0 47 00 00";
 const char kPickCode[] = "48 63 02 83 F8 21 75 17 83 7A 08 00 B8 E8 07 00 00 41 B8 C8 0B 00 00 41 0F 4E C0 48 03 C1 C3 83 F8 1C 75 0F 48 63 42 08 48 05 7D 01 00 00 48 8D 04 C1 C3 48 05 DC 00 00 00 48 8D 04 C1 C3";
 const char kLoadCode[] = "4D 8D 8D 50 07 00 00 4C 8D 85 ?? ?? ?? ?? 48 8B D6 49 8B CE E8";
 const char kOpenPath[] = "meshes/roadworks_beer_open.mesh";
-const char kHungPath[] = "meshes/roadworks_beer_pack_hand.mesh";
-const char kFingerCode[] = "48 69 C1 A8 00 00 00 48 03 45 ?? 48 8D B8 ?? ?? ?? ?? EB ?? 48 8B 7D ?? 48 81 C7 ?? ?? ?? ?? 84 D2 75 0A 48 69 C9 A8 00 00 00 48 03 F9 48 85 FF";
 const char kPlaceCode[] = "F2 0F 11 8F B0 47 00 00 F2 0F 11 87 A8 47 00 00 F2 0F 11 97 B8 47 00 00";
 const char kSpineCode[] = "4C 8B DC 55 53 57 41 54 49 8D AB 28 FF FF FF 48 81 EC B8 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 48 80 BD 00 01 00 00 00 4D 8B E0 4C 89 4C 24 28 48 8B FA";
 const char kDrawnCode[] = "0F B6 45 80 88 44 24 20 4C 8D 8D ?? ?? ?? ?? 4C 8D 85 ?? ?? ?? ?? 48 8D 95 ?? ?? ?? ?? 49 8B CF E8";
 const char kFigureCode[] = "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 98 78 FF FF B8 88 88 00 00 E8 ?? ?? ?? ?? 48 2B E0";
-constexpr size_t kRow = 200, kMost = 0x40, kSide = 0x54, kHandAt = 0x58, kTurnAt = 0x64, kModelTurnAt = 0x70, kManAt = 0x7C, kLadyAt = 0x88, kLeftAt = 0x94, kFlags = 0xC4;
+constexpr size_t kRow = 200, kMost = 0x40, kSide = 0x54, kHandAt = 0x58, kTurnAt = 0x64, kLeftAt = 0x94, kFlags = 0xC4;
 constexpr size_t kBag = 0x258, kPicked = 0x240, kEmpty = 0x248, kFirst = 0x24C, kStride = 0x1C;
 constexpr size_t kSeat = 0x2100, kHoldOn = 0x2168, kLocal = 0x2438, kKick = 0x44D0, kHand = 0x4514, kAim = 0x4520, kArm = 0x45A8, kChest = 0x4728, kPlace = 0x47A8, kPole = 0x47C0, kSideNow = 0x4510, kRaise = 0x4568, kBothNow = 0x4598;
 const char kEyeCode[] = "40 55 53 57 48 8D AC 24 20 FE FF FF 48 81 EC E0 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 C0 01 00 00 48 8B FA 48 8B D9 45 84 C0 0F 84";
@@ -1798,10 +1839,6 @@ constexpr float kCloser = 0.03f;
 constexpr double kOwnEyes = 1.0, kLensMs = 300.0, kEyesMs = 150.0;
 constexpr uint32_t kBothHands = 4;
 constexpr int32_t kSmgMost = 40, kPackMost = 6;
-constexpr int kOneCan = 1, kByHandle = 2;
-constexpr int32_t kFistItem = 9;
-constexpr float kHungAt[3] = {0.03f, -0.11f, 0.008f};
-constexpr size_t kFingers = 0xA8, kHeldModels = 0xDC;
 constexpr double kNear = 2.0, kGoneMs = 2000.0, kLateMs = 700.0, kSettledMs = 600.0;
 
 using PoseFn = uintptr_t (*)(void*);
@@ -1852,14 +1889,6 @@ const uint8_t* g_drawn = nullptr;
 LoadFn g_load = nullptr;
 PickFn g_pick = nullptr;
 void* g_open = nullptr;
-void* g_hung = nullptr;
-size_t g_fingers[2] = {};
-std::atomic<bool> g_carry{false};
-struct Carrier {
-    const void* who = nullptr;
-    double seen = 0;
-};
-Carrier g_carriers[16];
 std::atomic<void**> g_shut[kCanCount];
 thread_local uint8_t* t_lifted = nullptr;
 thread_local drink::Pose t_pose{};
@@ -1870,8 +1899,7 @@ uint8_t* g_row = nullptr;
 uint8_t* g_smg_row = nullptr;
 uint8_t g_was[kRow];
 std::atomic<bool> g_on{false}, g_drank{false};
-bool g_counted = false;
-int g_gripped = 0;
+bool g_gripped = false, g_counted = false;
 std::atomic<ULONGLONG> g_walks_ms{0};
 bool g_strange = false;
 SRWLOCK g_hold_lock = SRWLOCK_INIT;
@@ -2055,67 +2083,6 @@ void place_hand(uint8_t* who)
     g_drank.store(true, std::memory_order_relaxed);
 }
 
-void carry_hand(uint8_t* who, bool want)
-{
-    uint32_t slot = 0;
-    const uint8_t* item = want ? hand_slot(who, &slot) : nullptr;
-    bool here = item && get<int32_t>(item) == kBeerFlare;
-    double now = clock_ms(), eye[3];
-    Lock lock(g_hold_lock);
-    Carrier *mine = nullptr, *spare = nullptr;
-    for (Carrier& c : g_carriers) {
-        if (c.who == who) mine = &c;
-        else if (!c.who || now - c.seen > kGoneMs) spare = &c;
-    }
-    if (!here) {
-        if (!mine) return;
-        memset(who + kKick, 0, 12);
-        *mine = Carrier{};
-        return;
-    }
-    if (!mine) {
-        if (!spare) return;
-        mine = spare;
-        mine->who = who;
-    }
-    mine->seen = now;
-    float aim[9], shoulder[3], turn[3], hand[3], kick[3];
-    memcpy(aim, who + kAim, sizeof(aim));
-    memcpy(shoulder, who + kArm + 48, sizeof(shoulder));
-    memcpy(turn, g_row + kTurnAt, sizeof(turn));
-    if (!drink::carry(aim, shoulder, turn, own_eyes(who, now, eye), get<uint64_t>(who + kSeat) != 0 || get<uint64_t>(who + kHoldOn) != 0, hand, kick)) return;
-    memcpy(who + kHand, hand, sizeof(hand));
-    memcpy(who + kKick, kick, sizeof(kick));
-}
-
-struct Fist {
-    uint8_t* at[2] = {};
-    uint8_t was[2][kFingers];
-};
-
-thread_local uint8_t* t_shelf = nullptr;
-thread_local Fist* t_fist = nullptr;
-
-void close_fist(uint8_t* shelf, const uint8_t* who, Fist* fist)
-{
-    if (fist->at[0] || !g_carry.load(std::memory_order_relaxed) || !shelf || !g_fingers[0]) return;
-    void** shut = g_shut[0].load(std::memory_order_acquire);
-    if (!shut || reinterpret_cast<uint8_t*>(shut) != shelf + (kHeldModels + kBeerFlare) * sizeof(void*)) return;
-    uint32_t slot = 0;
-    const uint8_t* item = hand_slot(who, &slot);
-    if (!item || get<int32_t>(item) != kBeerFlare) return;
-    for (int i = 0; i < 2; ++i) {
-        uint8_t* shapes = shelf + g_fingers[i];
-        if (shapes[kFistItem * kFingers] != 1 || shapes[kBeerFlare * kFingers] != 1) return;
-    }
-    for (int i = 0; i < 2; ++i) {
-        uint8_t* shapes = shelf + g_fingers[i];
-        fist->at[i] = shapes + kBeerFlare * kFingers;
-        memcpy(fist->was[i], fist->at[i], kFingers);
-        memcpy(fist->at[i], shapes + kFistItem * kFingers, kFingers);
-    }
-}
-
 uintptr_t solve_hook(void* arm, void* aim)
 {
     uint8_t* who = t_lifted;
@@ -2157,15 +2124,7 @@ uintptr_t figure_hook(Word a, Word b, Word c, Word d, Word e, Word f, Word g, Wo
     uint8_t* was_shown = t_shown;
     t_drawing = true;
     t_shown = nullptr;
-    Fist fist;
-    uint8_t* was_shelf = t_shelf;
-    Fist* was_fist = t_fist;
-    t_shelf = reinterpret_cast<uint8_t*>(o);
-    t_fist = &fist;
     uintptr_t result = g_figure(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o);
-    for (int side = 0; side < 2 && fist.at[side]; ++side) memcpy(fist.at[side], fist.was[side], kFingers);
-    t_shelf = was_shelf;
-    t_fist = was_fist;
     if (t_shown && beer::is(get<int32_t>(t_shown)) && get<int32_t>(t_shown + 8) == 0) {
         const int32_t none = 0;
         memcpy(t_shown, &none, 4);
@@ -2193,7 +2152,6 @@ uintptr_t spine_hook(void* who, float* stomach, float* chest, float* head, uint8
 #ifdef ROADWORKS_CLIENT_TEST
     drawn = true;
 #endif
-    if (drawn && who && t_drawing && t_fist) close_fist(t_shelf, static_cast<const uint8_t*>(who), t_fist);
     if (!drawn || !who || !head || !g_on.load(std::memory_order_relaxed)) return result;
     if (t_drawing && !t_shown) show_kept(static_cast<const uint8_t*>(who));
     double back = 0.0, now = clock_ms();
@@ -2217,11 +2175,6 @@ uintptr_t load_hook(void* meshes, void* files, const Path* path, void** out)
         g_open = nullptr;
         Path open{kOpenPath, sizeof(kOpenPath) - 1, sizeof(kOpenPath)};
         g_load(meshes, files, &open, &g_open);
-        if (which == 0) {
-            g_hung = nullptr;
-            Path hung{kHungPath, sizeof(kHungPath) - 1, sizeof(kHungPath)};
-            g_load(meshes, files, &hung, &g_hung);
-        }
         g_shut[which].store(out, std::memory_order_release);
     }
     return result;
@@ -2263,7 +2216,6 @@ int32_t beer_here()
 void** pick_hook(void* shelf, const uint8_t* item)
 {
     void** mesh = g_pick(shelf, item);
-    if (item && get<int32_t>(item) == kBeerFlare && g_carry.load(std::memory_order_relaxed) && mesh == g_shut[0].load(std::memory_order_acquire) && usable(g_hung)) return &g_hung;
     if (!item || !beer::is(get<int32_t>(item)) || !g_on.load(std::memory_order_relaxed)) return mesh;
     int32_t left = get<int32_t>(item + 8);
     size_t which = get<int32_t>(item) == kCans[0].item ? 0 : 1;
@@ -2281,12 +2233,6 @@ uintptr_t pose_hook(void* who)
 {
     const uint8_t* body = static_cast<const uint8_t*>(who);
     if (body && body[kLocal] != 0) g_walks_ms.store(get<uint64_t>(body + kSeat) == 0 && get<uint64_t>(body + kHoldOn) == 0 ? GetTickCount64() : 0, std::memory_order_relaxed);
-    static std::atomic<bool> carried{false};
-    bool carrying = g_carry.load(std::memory_order_relaxed);
-    if (who && g_row && (carrying || carried.load(std::memory_order_relaxed))) {
-        carry_hand(static_cast<uint8_t*>(who), carrying);
-        carried.store(true, std::memory_order_relaxed);
-    }
     if (who && g_on.load(std::memory_order_relaxed)) place_hand(static_cast<uint8_t*>(who));
     t_posed = who;
     uintptr_t result = g_pose(who);
@@ -2323,7 +2269,7 @@ void sip_near(const double* place, bool fresh)
     nearest->last = nearest->gone_ms > 0.0 || (nearest->left == 1 && now - nearest->left_ms > kSettledMs);
 }
 
-void grip(int want);
+void grip(bool want);
 
 void pack_count(bool want)
 {
@@ -2374,8 +2320,7 @@ void tick()
         if (!said) slog("beer: drunk in first person, with the can before the eyes");
         said = true;
     }
-    grip(item == kBeerFlare ? kOneCan : pack && g_pick && g_fingers[0] && usable(g_hung) ? kByHandle : 0);
-    g_carry.store(g_gripped == kByHandle, std::memory_order_relaxed);
+    grip(item == kBeerFlare);
     bool smg = item == kBeerSmg;
     count(smg);
     if (smg) {
@@ -2387,20 +2332,20 @@ void tick()
         if (!said) slog(smg ? "beer: the game holds it in one hand here" : "beer: the game holds this item in another way than this mod knows, so it is left as it is");
         said = true;
     }
-    g_on.store(smg || g_gripped == kOneCan, std::memory_order_relaxed);
+    g_on.store(smg || g_gripped, std::memory_order_relaxed);
 }
 
-void grip(int want)
+void grip(bool want)
 {
     if (want == g_gripped) return;
-    if (g_gripped) {
+    if (!want) {
         memcpy(g_row + kFlags, g_was + kFlags, 4);
         memcpy(g_row + kLeftAt, g_was + kLeftAt, 12);
         memcpy(g_row + kSide, g_was + kSide, 28);
-        if (g_gripped == kByHandle) memcpy(g_row + kModelTurnAt, g_was + kModelTurnAt, 36);
-        g_gripped = 0;
+        g_gripped = false;
+        return;
     }
-    if (!want || g_strange) return;
+    if (g_strange) return;
     memcpy(g_was, g_row, sizeof(g_was));
     uint32_t flags = get<uint32_t>(g_was + kFlags);
     float side = get<float>(g_was + kSide), right = get<float>(g_was + kHandAt), left = get<float>(g_was + kLeftAt);
@@ -2411,26 +2356,15 @@ void grip(int want)
     }
     const float one = 1.0f;
     memcpy(g_row + kSide, &one, 4);
-    if (want == kByHandle) {
-        for (size_t i = 0; i < 3; ++i) {
-            float at = static_cast<float>(drink::kCarryDown[i]), turn = i == 1 ? static_cast<float>(drink::kCarryTurn) : 0.0f;
-            memcpy(g_row + kHandAt + i * 4, &at, 4);
-            memcpy(g_row + kTurnAt + i * 4, &turn, 4);
-        }
-        memset(g_row + kModelTurnAt, 0, 12);
-        memcpy(g_row + kManAt, kHungAt, 12);
-        memcpy(g_row + kLadyAt, kHungAt, 12);
-    } else {
-        memcpy(g_row + kHandAt, drink::kGrip, 12);
-        memcpy(g_row + kTurnAt, drink::kGripTurn, 12);
-    }
+    memcpy(g_row + kHandAt, drink::kGrip, 12);
+    memcpy(g_row + kTurnAt, drink::kGripTurn, 12);
     memset(g_row + kLeftAt, 0, 12);
     flags &= ~kBothHands;
     memcpy(g_row + kFlags, &flags, 4);
-    g_gripped = want;
-    static int said = 0;
-    if (said != want) slog(want == kByHandle ? "beer: the 6 pack is carried by its handle" : "beer: held in one hand on this server");
-    said = want;
+    g_gripped = true;
+    static bool said = false;
+    if (!said) slog("beer: held in one hand on this server");
+    said = true;
 }
 
 void setup(const uint8_t* begin, const uint8_t* end)
@@ -2466,11 +2400,6 @@ void setup(const uint8_t* begin, const uint8_t* end)
     if (!pick || !load || load < begin || load >= end || !g_api->hook(g_mod, const_cast<uint8_t*>(load), reinterpret_cast<void*>(&load_hook), reinterpret_cast<void**>(&g_load), "model loader") || !g_load ||
         !g_api->hook(g_mod, const_cast<uint8_t*>(pick), reinterpret_cast<void*>(&pick_hook), reinterpret_cast<void**>(&g_pick), "held model") || !g_pick)
         slog("beer: the way the game picks the model in the hand wasn't found, so the can doesn't pop open");
-    if (const uint8_t* fingers = g_figure && g_pick ? find_once(begin, end, kFingerCode) : nullptr) {
-        size_t man = get<uint32_t>(fingers + 14), lady = get<uint32_t>(fingers + 27);
-        if (man > 0x800 && man < 0x20000 && lady > man && lady < 0x40000) g_fingers[0] = man, g_fingers[1] = lady;
-    }
-    if (!g_fingers[0]) slog("beer: the way the game picks the shape of the fingers wasn't found, so the 6 pack stays in both hands");
     slog("beer: one hand and drinking are ready (arm pose at game+0x%llx, items at game+0x%llx)", game_offset(pose), game_offset(target(table, 6)));
 }
 
@@ -3856,6 +3785,13 @@ extern "C" __declspec(dllexport) int rwc_sips(int set)
 }
 
 extern "C" __declspec(dllexport) void rwc_on_roadworks(int on) { g_core_forced.store(on); }
+
+extern "C" __declspec(dllexport) void* rwc_dots(void* widen)
+{
+    void* was = reinterpret_cast<void*>(item_icon::g_widen.load());
+    item_icon::g_widen.store(reinterpret_cast<item_icon::WidenFn>(widen));
+    return was;
+}
 
 extern "C" __declspec(dllexport) int rwc_eye(void* eye)
 {
