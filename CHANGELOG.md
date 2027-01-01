@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.28
+
+- You stay drunk twice as long.
+
 ## 0.4.27
 
 - In a tunnel the route goes on along the tunnel. It started on the road above it before and led you off the highway.
