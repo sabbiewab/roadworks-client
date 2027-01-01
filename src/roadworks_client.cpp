@@ -1,20 +1,25 @@
+#include "drink_pose.h"
+#include "drunk.h"
 #include "icons.h"
 #include "minimap.h"
 #include "route.h"
 #include "swml_v4.h"
 
+#include <intrin.h>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstddef>
 #include <cwchar>
 #include <memory>
+#include <mmsystem.h>
 
 namespace {
 
 #ifdef ROADWORKS_CLIENT_BETA
-const char kVersion[] = "Roadworks Client Beta 0.4.10";
+const char kVersion[] = "Roadworks Client Beta 0.4.25";
 #else
-const char kVersion[] = "Roadworks Client 0.4.10";
+const char kVersion[] = "Roadworks Client 0.4.25";
 #endif
 
 const swml_api* g_api = nullptr;
@@ -54,6 +59,7 @@ struct Settings {
     double margin_y = 5;
     bool hide_clock = true;
     bool items = true;
+    double knife_volume = 60;
     bool server_temperature = true;
 };
 
@@ -119,6 +125,7 @@ Settings read_settings()
     s.margin_y = setting_number(L"minimap", L"margin_y", d.margin_y, 0, 40);
     s.hide_clock = setting_bool(L"hud", L"hide_clock", d.hide_clock);
     s.items = setting_bool(L"items", L"roadworks_items", d.items);
+    s.knife_volume = setting_number(L"items", L"knife_volume", d.knife_volume, 0, 100);
     s.server_temperature = setting_bool(L"weather", L"server_temperature", d.server_temperature);
     return s;
 }
@@ -130,6 +137,8 @@ struct Player {
     double x = 0, y = 0, z = 0, heading = 0;
     double speed = 0;
     double map_view[16] = {};
+    bool pinned = false;
+    double pin_x = 0, pin_z = 0;
     ULONGLONG seen_ms = 0;
 };
 
@@ -142,6 +151,8 @@ std::atomic<bool> g_hide_clock{true};
 std::atomic<bool> g_items{true};
 std::atomic<ULONGLONG> g_core_seen_ms{0};
 std::atomic<int> g_core_forced{-1};
+std::atomic<int32_t> g_beer_item{0};
+constexpr int32_t kBeerFlare = 14, kBeerSmg = 38;
 
 bool on_roadworks()
 {
@@ -251,6 +262,17 @@ namespace item_names {
 void tick();
 }
 
+namespace tipsy {
+void look(uint8_t* state, bool free);
+}
+
+namespace hold {
+void tick();
+bool on_foot();
+void sip_own(bool fresh, bool last);
+void sip_near(const double* place, bool fresh);
+}
+
 namespace map_state {
 
 const char kUpdatePattern[] =
@@ -268,7 +290,14 @@ constexpr size_t kMapView = 0x7A0;
 constexpr size_t kCameraMatrix = 0x8;
 const char kUpdateCall[] = "48 8D 8F ?? ?? ?? ?? 48 8D 87 ?? ?? ?? ?? 48 89 44 24 20 4D 8B CD 4D 8B C7 49 8B D6 E8";
 const char kPhotoSync[] = "45 0F B6 96 ?? ?? ?? ?? 45 38 51 50 74 05 41 C6 41 51 01 45 88 51 50";
+const char kPinCode[] = "41 0F 11 87 ?? ?? ?? ?? F2 0F 10 45 ?? F2 41 0F 11 87 ?? ?? ?? ?? 48 B8 00 00 00 00 00 00 14 40";
+const char kPinnedCode[] = "41 C6 87 ?? ?? ?? ?? 01";
+const char kDrawCall[] = "BA ?? ?? ?? ?? 41 B8 ?? ?? ?? ?? 38 9F F8 04 00 00 44 0F 44 C2 4C 03 C7 48 89 44 24 28 89 4C 24 20 4C 8B CE 48 8B 5C 24 48 48 8B D3 48 8B CF E8";
+constexpr size_t kPinReach = 0x80;
+constexpr size_t kStateMost = 0x1200;
 size_t g_photo = 0;
+size_t g_pin = 0, g_pinned = 0;
+size_t g_open_view = 0;
 
 using UpdateFn = void (*)(void*, void*, void*, void*, void*);
 UpdateFn g_original = nullptr;
@@ -297,6 +326,10 @@ void capture(const uint8_t* state, const uint8_t* camera)
     bool photo = g_photo && state[g_photo] == 1;
     bool ok = sound(m);
     bool have_look = false;
+    double pin[3] = {};
+    bool pinned = g_pin && state[g_pinned] == 1;
+    if (pinned) memcpy(pin, state + g_pin, sizeof(pin));
+    pinned = pinned && std::isfinite(pin[0]) && std::isfinite(pin[2]) && std::fabs(pin[0]) < 1.0e5 && std::fabs(pin[2]) < 1.0e5;
     if (camera) {
         memcpy(look, camera + kCameraMatrix, sizeof(look));
         have_look = sound(look) && look[8] * look[8] + look[10] * look[10] > 0.04;
@@ -308,6 +341,9 @@ void capture(const uint8_t* state, const uint8_t* camera)
     g_player.map_open = !closed;
     g_player.photo = photo;
     memcpy(g_player.map_view, map_view, sizeof(map_view));
+    g_player.pinned = pinned;
+    g_player.pin_x = pin[0];
+    g_player.pin_z = pin[2];
     if (!ok) return;
     g_player.x = m[12];
     g_player.y = m[13];
@@ -330,7 +366,60 @@ void hook(void* state, void* a, void* b, void* c, void* camera)
 {
     g_original(state, a, b, c, camera);
     if (state) capture(static_cast<const uint8_t*>(state), static_cast<const uint8_t*>(camera));
+    if (state) tipsy::look(static_cast<uint8_t*>(state), static_cast<const uint8_t*>(state)[kMapClosed] != 0 && !(g_photo && static_cast<const uint8_t*>(state)[g_photo] == 1));
+    hold::tick();
     item_names::tick();
+}
+
+using DrawFn = void (*)(void*, void*, void*, void*, uintptr_t, void*);
+DrawFn g_draw = nullptr;
+
+void over_map();
+
+void draw_hook(void* state, void* ctx, void* view, void* d, uintptr_t mode, void* f)
+{
+    g_draw(state, ctx, view, d, mode, f);
+    if (state && view == static_cast<uint8_t*>(state) + g_open_view && static_cast<const uint8_t*>(state)[kMapClosed] == 0) over_map();
+}
+
+void find_pin(const uint8_t* begin, const uint8_t* end)
+{
+    const uint8_t* store = find_once(begin, end, kPinCode);
+    uint32_t place = 0, third = 0, flag = 0;
+    if (store && static_cast<size_t>(store - begin) > kPinReach) {
+        memcpy(&place, store + 4, sizeof(place));
+        memcpy(&third, store + 18, sizeof(third));
+        std::vector<const uint8_t*> set = find_all(store - kPinReach, store, kPinnedCode);
+        if (set.size() == 1) memcpy(&flag, set[0] + 3, sizeof(flag));
+    }
+    if (flag == 0 || third != place + 16 || place + 24 > kStateMost || flag >= kStateMost) {
+        slog("routes: the game's own map waypoint wasn't found, so no way is drawn to it");
+        return;
+    }
+    g_pinned = flag;
+    g_pin = place;
+    slog("routes: a way is drawn to your own map waypoint too (+0x%x, +0x%x)", flag, place);
+}
+
+void find_draw(const uint8_t* begin, const uint8_t* end)
+{
+    const uint8_t* call = find_once(begin, end, kDrawCall);
+    const uint8_t* target = nullptr;
+    uint32_t open = 0;
+    if (call) {
+        size_t lead = parse_pattern(kDrawCall).bytes.size();
+        int32_t rel = 0;
+        memcpy(&rel, call + lead, sizeof(rel));
+        target = call + lead + 4 + rel;
+        memcpy(&open, call + 1, sizeof(open));
+        if (target < begin || target >= end || open >= kStateMost) target = nullptr;
+    }
+    g_open_view = open;
+    if (!target || !g_api->hook(g_mod, const_cast<uint8_t*>(target), reinterpret_cast<void*>(&draw_hook), reinterpret_cast<void**>(&g_draw), "map drawing") || !g_draw) {
+        slog("routes: the game's map drawing wasn't found, so the ways on the big map lie over the chat");
+        return;
+    }
+    slog("routes: the ways on the big map are drawn under the chat (map drawing at game+0x%llx)", game_offset(target));
 }
 
 bool setup(const uint8_t* begin, const uint8_t* end)
@@ -363,6 +452,8 @@ bool setup(const uint8_t* begin, const uint8_t* end)
     } else {
         slog("minimap: the game's photo mode mark wasn't found, so the minimap stays in photo mode");
     }
+    find_pin(begin, end);
+    find_draw(begin, end);
     return true;
 }
 
@@ -379,6 +470,7 @@ const char kResult[] = "roadworks_client.net.result";
 #endif
 const uint8_t kFormat = 1;
 const uint8_t kDrawsMapRoutes = 1;
+const uint8_t kDrawsPartyRoutes = 2;
 const ULONGLONG kAgainMs = 30000;
 const ULONGLONG kRetryMs = 3000;
 
@@ -398,7 +490,7 @@ void tell(const swml_peer& peer)
         Lock lock(g_lock);
         map_routes = g_settings.map_routes;
     }
-    uint8_t flags = map_routes ? kDrawsMapRoutes : 0;
+    uint8_t flags = map_routes ? kDrawsMapRoutes | kDrawsPartyRoutes : 0;
     ULONGLONG now = GetTickCount64();
     if (memcmp(&peer, &g_told, sizeof(peer)) == 0 && flags == g_told_flags && now - g_told_ms < kAgainMs) return;
     uint8_t payload[2] = {kFormat, flags};
@@ -757,6 +849,8 @@ struct Swap {
     const char* from;
     const char* to;
     const char* older;
+    int32_t only = 0;
+    bool shared = false;
     const uint8_t* key = nullptr;
     Text* text = nullptr;
     uint32_t id = 0;
@@ -772,6 +866,10 @@ Swap g_swaps[] = {
     {"Dog Whistle", "Knife", nullptr},
     {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife", nullptr},
     {"Uranium Ingot", "Wheat", nullptr},
+    {"Flaregun Ammo", "Beer", nullptr, kBeerFlare},
+    {"[$[action_equipment_use]] Reload flaregun", "[$[action_equipment_use]] Drink", nullptr, kBeerFlare},
+    {"SMG Ammo", "Beer", nullptr, kBeerSmg},
+    {"[$[action_equipment_use]] Reload", "[$[action_equipment_use]] Drink", nullptr, kBeerSmg, true},
 };
 bool g_ready = false;
 ULONGLONG g_tick_ms = 0;
@@ -811,7 +909,10 @@ void setup()
 {
     if (!game_rtti::setup(g_api->game_base())) return;
     int keys = 0;
+    int all = 0;
     for (Swap& s : g_swaps) {
+        if (s.shared) continue;
+        ++all;
         s.key = find_text(s.from);
         if (s.key) ++keys;
     }
@@ -837,9 +938,8 @@ void setup()
         }
     }
     g_ready = found > 0;
-    int all = static_cast<int>(sizeof(g_swaps) / sizeof(g_swaps[0]));
-    if (found == all) slog("names: the game's texts for the knife, wheat and the traffic cone are found");
-    else slog("names: %d of the game's %d texts for the knife, wheat and the traffic cone are found, the others stay as they are", found, all);
+    if (found == all) slog("names: the game's texts for the knife, beer, wheat and the traffic cone are found");
+    else slog("names: %d of the game's %d texts for the knife, beer, wheat and the traffic cone are found, the others stay as they are", found, all);
     int copies = 0;
     static const uint8_t kName[] = {0x48, 0x8B, 0xD8, 0x8B, 0x50, 0x0C, 0x48, 0x8D, 0x0D};
     static const uint8_t kHint[] = {0x90, 0x48, 0x8B, 0xD0, 0x48, 0x8D, 0x0D};
@@ -870,6 +970,12 @@ void setup()
     else if (found) slog("names: the game's item list wasn't found, so an item in the hand keeps the game's own name");
 }
 
+void rows(uint8_t* table, size_t row)
+{
+    for (Swap& s : g_swaps)
+        if (s.only == kBeerSmg) s.copy = reinterpret_cast<Copy*>(table + row * static_cast<size_t>(s.only) + (s.from[0] == '[' ? 0x20 : 0));
+}
+
 void apply(Swap& s, bool want)
 {
     Text* t = s.text;
@@ -883,7 +989,7 @@ void apply(Swap& s, bool want)
         memcpy(t->data, s.to, n + 1);
         t->size = static_cast<uint32_t>(n);
         s.swapped = true;
-        if (g_said != 1) slog("names: the knife, wheat and the traffic cone have their own names on this server");
+        if (g_said != 1) slog("names: the knife, beer, wheat and the traffic cone have their own names on this server");
         g_said = 1;
         return;
     }
@@ -901,10 +1007,27 @@ bool reads(const Copy* c, const char* text, size_t n)
     return text && c->size == n && memcmp(c->data, text, n) == 0;
 }
 
+bool sound(const Copy* c, const char* text)
+{
+    __try {
+        return c->data && c->room <= 4096 && c->size < c->room && reads(c, text, strlen(text));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void apply_copy(Swap& s, bool want)
 {
     Copy* c = s.copy;
-    if (!c || !c->data || c->room > 4096 || c->size >= c->room) return;
+    if (!c) return;
+    if (want && s.older && !s.copy_swapped && !sound(c, s.to) && !sound(c, s.from) && !sound(c, s.older)) {
+        Copy* name = c - 2;
+        if (reinterpret_cast<const uint8_t*>(name) >= game_rtti::g_data_b && (sound(name, s.older) || sound(name, s.from))) {
+            s.copy = c = name;
+            slog("names: the traffic cone's name in the game's item list is one place before the one its code points at");
+        }
+    }
+    if (!c->data || c->room > 4096 || c->size >= c->room) return;
     size_t n = strlen(s.to);
     bool ours = reads(c, s.to, n);
     if (want) {
@@ -931,10 +1054,107 @@ void tick()
     if (now - g_tick_ms < 500) return;
     g_tick_ms = now;
     bool want = g_items.load(std::memory_order_relaxed) && on_roadworks();
+    int32_t beer = g_beer_item.load(std::memory_order_relaxed);
     for (Swap& s : g_swaps) {
-        apply(s, want);
-        apply_copy(s, want);
+        bool now_ours = want && (s.only == 0 || s.only == beer);
+        apply(s, now_ours);
+        apply_copy(s, now_ours);
     }
+}
+
+}
+
+namespace knife {
+void drink(bool fresh);
+}
+
+namespace beer {
+
+const int32_t kRounds = 4;
+const uint32_t kSlots = 11;
+const double kFine = 1.0, kFull = 6.0, kMost = 12.0, kSoberMs = 20000.0;
+const ULONGLONG kSipMs = 1000;
+const ULONGLONG kTakenMs = 3000, kStackedMs = 1500;
+
+struct Held {
+    bool here = false, used = false;
+    int32_t left = 0;
+    ULONGLONG stacked_ms = 0;
+};
+
+Held g_held[kSlots];
+SRWLOCK g_beer_lock = SRWLOCK_INIT;
+double g_sips = 0;
+ULONGLONG g_at_ms = 0, g_sip_ms = 0;
+std::atomic<int> g_said{0};
+std::atomic<double> g_level{0.0};
+std::atomic<ULONGLONG> g_level_ms{0};
+
+bool is(int32_t id) { return id != 0 && id == g_beer_item.load(std::memory_order_relaxed); }
+
+double level() { return GetTickCount64() < g_level_ms.load(std::memory_order_relaxed) + 1500 ? g_level.load(std::memory_order_relaxed) : 0.0; }
+
+double sober(ULONGLONG now)
+{
+    if (g_at_ms && now > g_at_ms) g_sips = std::max(0.0, g_sips - static_cast<double>(now - g_at_ms) / kSoberMs);
+    g_at_ms = now;
+    return g_sips;
+}
+
+void sip(ULONGLONG now, bool fresh, bool last)
+{
+    {
+        Lock lock(g_beer_lock);
+        if (g_sip_ms && now - g_sip_ms < kSipMs) return;
+        sober(now);
+        g_sip_ms = now;
+        g_sips = std::min(kMost, g_sips + 1.0);
+    }
+    if (g_items.load(std::memory_order_relaxed) && on_roadworks()) {
+        knife::drink(fresh);
+        hold::sip_own(fresh, last);
+    }
+    if (g_said.exchange(1) == 0) slog("beer: a sip is counted");
+}
+
+void watch(uint32_t slot, int32_t id, int32_t left, bool used)
+{
+    if (slot >= kSlots) return;
+    Held& was = g_held[slot];
+    if (!is(id)) {
+        was.here = false;
+        was.stacked_ms = 0;
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (was.here) {
+        bool pressed = used && !was.used && was.left > 0;
+        if (left > was.left) was.stacked_ms = now;
+        bool settled = !was.stacked_ms || now - was.stacked_ms > kStackedMs;
+        bool taken = left == was.left - 1 && was.left <= kRounds && settled;
+        ULONGLONG last = 0;
+        {
+            Lock lock(g_beer_lock);
+            last = g_sip_ms;
+        }
+        if (pressed || (taken && (!last || now - last > kTakenMs))) sip(now, was.left >= kRounds, was.left <= 1);
+    }
+    was.here = true;
+    was.used = used;
+    was.left = left;
+}
+
+void clear()
+{
+    Lock lock(g_beer_lock);
+    g_sips = 0;
+    g_sip_ms = 0;
+}
+
+double strength()
+{
+    Lock lock(g_beer_lock);
+    return std::clamp((sober(GetTickCount64()) - kFine) / (kFull - kFine), 0.0, 1.0);
 }
 
 }
@@ -945,6 +1165,7 @@ struct Item {
     int32_t id;
     int32_t state;
     int32_t kind;
+    uint8_t used;
 };
 
 struct Name {
@@ -973,6 +1194,7 @@ std::atomic<bool> g_said{false};
 
 void* slot_hook(void* bar, void* owner, uint32_t slot, const Item* item)
 {
+    if (item && g_items.load(std::memory_order_relaxed) && on_roadworks()) beer::watch(slot, item->id, item->kind, beer::is(item->id) && item->used != 0);
     g_item.store(item, std::memory_order_relaxed);
     void* result = g_slot(bar, owner, slot, item);
     g_item.store(nullptr, std::memory_order_relaxed);
@@ -1007,6 +1229,1026 @@ void setup(const uint8_t* begin, const uint8_t* end)
     }
     if (!g_api->hook(g_mod, const_cast<uint8_t*>(slot), reinterpret_cast<void*>(&slot_hook), reinterpret_cast<void**>(&g_slot), "inventory slot") || !g_slot)
         slog("icons: the game's inventory code could not be reached, so wheat keeps the game's own icon in the inventory");
+}
+
+}
+
+namespace knife {
+
+const char kTopic[] = "roadworks_core.stab";
+const uint8_t kFormat = 1;
+const size_t kSize = 29;
+const ULONGLONG kStaleMs = 2000;
+const size_t kMost = 8;
+const char kSimulationType[] = ".?AUc_game_state_simulation@@";
+const char kSceneType[] = ".?AUc_scene@@";
+const char kBloodCode[] =
+    "48 8B C4 48 89 58 08 48 89 78 10 55 48 8D 68 ?? 48 81 EC ?? ?? 00 00 0F 29 78 E8 44 0F 29 40 D8 44 0F 29 48 C8 44 0F 29 50 B8 44 0F 29 58 A8 44 "
+    "0F 28 CA 48 8B F9 F3 0F 10 0D ?? ?? ?? ?? F3 44 0F 5C C9 0F 28 C3 F3 0F 59 05 ?? ?? ?? ?? F3 0F 5C C1 F3 44 0F 5E C8";
+const char kHandOver[] =
+    "49 8D 94 24 ?? ?? ?? ?? 49 8B 8C 24 ?? ?? ?? ?? 48 83 C1 ?? 48 8D 85 ?? ?? ?? ?? 48 89 44 24 58 48 8D 85 ?? ?? ?? ?? 48 89 44 24 50 41 0F B6 45 "
+    "1A 88 44 24 48 41 0F B6 45 19 88 44 24 40 41 0F B6 45 18 88 44 24 38 F3 41 0F 10 45 14 F3 0F 11 44 24 30 41 8B 45 10 89 44 24 28 48 89 54 24 "
+    "20 4D 8B CE 4C 8B C6 48 8B D7 E8";
+const char kEventsCode[] = "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ?? ?? ?? ?? B8 ?? ?? 00 00 E8 ?? ?? ?? ?? 48 2B E0";
+constexpr size_t kHandOverCall = 0x69;
+constexpr size_t kEventsMost = 0x10000;
+constexpr size_t kDamageMost = 0x800;
+
+using BloodFn = void (*)(void*, void*, float, float, uint8_t, const double*, const float*, uint8_t);
+using EventsFn = uintptr_t (*)(void*, void*, void*, void*, void*, void*);
+
+struct Hit {
+    double place[3];
+    float way[3];
+    float damage;
+    ULONGLONG ms;
+    ULONGLONG due_ms;
+    int bursts;
+};
+
+const float kFullBlood = 50.0f, kBloodPerBurst = 7.0f;
+const int kBurstsMost = 8;
+const ULONGLONG kBurstMs = 50;
+
+BloodFn g_blood = nullptr;
+EventsFn g_events = nullptr;
+size_t g_holder = 0, g_scene = 0;
+SRWLOCK g_hits_lock = SRWLOCK_INIT;
+Hit g_hits[kMost];
+size_t g_hit_count = 0;
+std::atomic<int> g_waiting{0};
+std::atomic<bool> g_failed{false};
+int g_said = 0;
+enum Sound { kStab, kOpen, kSip, kSounds };
+const char* const kSoundFiles[kSounds] = {"knife_stab.wav", "beer_open.wav", "beer_sip.wav"};
+const double kDrinkGain = 0.8;
+const uint32_t kSipLateMs = 280;
+const double kNear = 2.0, kFar = 40.0, kDrinkFar = 20.0, kSide = 0.7;
+const char kDrinkTopic[] = "roadworks_core.drink";
+const size_t kDrinkSize = 14;
+const ULONGLONG kOwnMs = 1500;
+const uint32_t kSoundMost = 1024 * 1024;
+
+std::atomic<int> g_volume{60};
+SRWLOCK g_sound_lock = SRWLOCK_INIT;
+std::vector<int16_t> g_samples[kSounds];
+uint32_t g_rates[kSounds] = {};
+std::vector<uint8_t> g_wave;
+std::atomic<int> g_last{-1}, g_sounds{0}, g_left{0}, g_right{0};
+
+uint32_t read32(const uint8_t* at)
+{
+    uint32_t v = 0;
+    memcpy(&v, at, sizeof(v));
+    return v;
+}
+
+uint16_t read16(const uint8_t* at)
+{
+    uint16_t v = 0;
+    memcpy(&v, at, sizeof(v));
+    return v;
+}
+
+bool load_sound(int which)
+{
+    if (!g_v4 || !g_v4->asset_read) return false;
+    uint32_t needed = 0;
+    swml_result r = g_v4->asset_read(g_mod, kSoundFiles[which], nullptr, 0, &needed);
+    if ((r != SWML_OK && r != SWML_BUFFER_SMALL) || needed < 44 || needed > kSoundMost) return false;
+    std::vector<uint8_t> file(needed);
+    if (g_v4->asset_read(g_mod, kSoundFiles[which], file.data(), needed, &needed) != SWML_OK || needed != file.size()) return false;
+    if (memcmp(file.data(), "RIFF", 4) != 0 || memcmp(file.data() + 8, "WAVE", 4) != 0) return false;
+    uint16_t channels = 0, bits = 0;
+    uint32_t rate = 0;
+    size_t at = 12;
+    while (at + 8 <= file.size()) {
+        uint32_t size = read32(&file[at + 4]);
+        if (size > file.size() - at - 8) return false;
+        const uint8_t* body = &file[at + 8];
+        if (memcmp(&file[at], "fmt ", 4) == 0 && size >= 16) {
+            if (read16(body) != 1) return false;
+            channels = read16(body + 2);
+            rate = read32(body + 4);
+            bits = read16(body + 14);
+        } else if (memcmp(&file[at], "data", 4) == 0) {
+            if (bits != 16 || channels < 1 || channels > 2 || rate < 8000 || rate > 48000) return false;
+            size_t frames = size / (2u * channels);
+            if (frames < 64) return false;
+            std::vector<int16_t> sample(frames);
+            for (size_t i = 0; i < frames; ++i) {
+                int sum = 0;
+                for (uint16_t c = 0; c < channels; ++c) sum += static_cast<int16_t>(read16(body + (i * channels + c) * 2));
+                sample[i] = static_cast<int16_t>(sum / channels);
+            }
+            Lock lock(g_sound_lock);
+            g_samples[which].swap(sample);
+            g_rates[which] = rate;
+            return true;
+        }
+        at += 8 + size + (size & 1);
+    }
+    return false;
+}
+
+double loudness(double distance, double far_end)
+{
+    if (distance <= kNear) return 1.0;
+    if (distance >= far_end) return 0.0;
+    double t = 1.0 - (distance - kNear) / (far_end - kNear);
+    return t * t;
+}
+
+void play(int which, double gain, double dx, double dz, double heading)
+{
+    double d = std::hypot(dx, dz), pan = 0;
+    if (d > 0.5) pan = std::clamp((dx * std::cos(heading) - dz * std::sin(heading)) / d, -1.0, 1.0) * kSide;
+    double left = std::min(1.0, 1.0 - pan) * gain, right = std::min(1.0, 1.0 + pan) * gain;
+    Lock lock(g_sound_lock);
+    const std::vector<int16_t>& sample = g_samples[which];
+    if (sample.empty()) return;
+    g_last.store(which, std::memory_order_relaxed);
+    g_left.store(static_cast<int>(left * 1000.0), std::memory_order_relaxed);
+    g_right.store(static_cast<int>(right * 1000.0), std::memory_order_relaxed);
+    g_sounds.fetch_add(1, std::memory_order_relaxed);
+#ifndef ROADWORKS_CLIENT_TEST
+    PlaySoundW(nullptr, nullptr, 0);
+    size_t quiet = which == kSip ? static_cast<size_t>(g_rates[which]) * kSipLateMs / 1000 : 0;
+    uint32_t bytes = static_cast<uint32_t>((quiet + sample.size()) * 4);
+    g_wave.assign(44 + bytes, 0);
+    auto put32 = [&](size_t at, uint32_t v) { memcpy(&g_wave[at], &v, 4); };
+    auto put16 = [&](size_t at, uint16_t v) { memcpy(&g_wave[at], &v, 2); };
+    memcpy(&g_wave[0], "RIFF", 4);
+    put32(4, 36 + bytes);
+    memcpy(&g_wave[8], "WAVEfmt ", 8);
+    put32(16, 16);
+    put16(20, 1);
+    put16(22, 2);
+    put32(24, g_rates[which]);
+    put32(28, g_rates[which] * 4);
+    put16(32, 4);
+    put16(34, 16);
+    memcpy(&g_wave[36], "data", 4);
+    put32(40, bytes);
+    for (size_t i = 0; i < sample.size(); ++i) {
+        int16_t l = static_cast<int16_t>(sample[i] * left), r = static_cast<int16_t>(sample[i] * right);
+        memcpy(&g_wave[44 + (quiet + i) * 4], &l, 2);
+        memcpy(&g_wave[46 + (quiet + i) * 4], &r, 2);
+    }
+    PlaySoundW(reinterpret_cast<LPCWSTR>(g_wave.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+#endif
+}
+
+void drink(bool fresh)
+{
+    double gain = g_volume.load(std::memory_order_relaxed) / 100.0 * kDrinkGain;
+    if (gain > 0.01) play(fresh ? kOpen : kSip, gain, 0, 0, 0);
+}
+
+
+bool is(const void* object, const char* type)
+{
+    const char* name = game_rtti::class_of(object);
+    return name && strcmp(name, type) == 0;
+}
+
+int spray(void* state, void* options, const Hit* hit)
+{
+    __try {
+        void* simulation = nullptr;
+        memcpy(&simulation, static_cast<uint8_t*>(state) + g_holder, sizeof(simulation));
+        if (!simulation || !is(simulation, kSimulationType)) return 0;
+        void* scene = nullptr;
+        memcpy(&scene, static_cast<uint8_t*>(simulation) + g_scene, sizeof(scene));
+        if (!scene || !is(scene, kSceneType)) return 0;
+        g_blood(static_cast<uint8_t*>(simulation) + g_scene, options, std::min(kFullBlood, hit->damage * 1.5f), 1.0f, 0, hit->place, hit->way, 0);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+void flush(void* state, void* options)
+{
+    Hit hits[kMost];
+    size_t count = 0;
+    {
+        Lock lock(g_hits_lock);
+        count = g_hit_count;
+        for (size_t i = 0; i < count; ++i) hits[i] = g_hits[i];
+        g_hit_count = 0;
+        ULONGLONG at = GetTickCount64();
+        for (size_t i = 0; i < count; ++i) {
+            if (at - hits[i].ms > kStaleMs) continue;
+            Hit later = hits[i];
+            if (at >= later.due_ms) {
+                --later.bursts;
+                later.due_ms = at + kBurstMs;
+            }
+            if (later.bursts > 0) g_hits[g_hit_count++] = later;
+        }
+        g_waiting.store(static_cast<int>(g_hit_count), std::memory_order_relaxed);
+    }
+    ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < count; ++i) {
+        if (now - hits[i].ms > kStaleMs || now < hits[i].due_ms) continue;
+        int done = spray(state, options, &hits[i]);
+        if (done > 0 && g_said != 1) slog("knife: a stab shows the game's own blood");
+        if (done == 0 && g_said != 2) slog("knife: the game's scene isn't as this version knows it, so a stab shows no blood");
+        if (done < 0) {
+            g_failed.store(true, std::memory_order_relaxed);
+            slog("knife: the game's blood code failed, so a stab shows no blood from now on");
+        }
+        g_said = done > 0 ? 1 : 2;
+    }
+}
+
+uintptr_t events_hook(void* state, void* a, void* b, void* c, void* queue, void* options)
+{
+    uintptr_t result = g_events(state, a, b, c, queue, options);
+    if (g_waiting.load(std::memory_order_relaxed) > 0 && state && options && !g_failed.load(std::memory_order_relaxed)) flush(state, options);
+    return result;
+}
+
+double play_at(int which, double gain, const double* place, double far_end)
+{
+    gain *= g_volume.load(std::memory_order_relaxed) / 100.0;
+    double dx = 0, dz = 0, heading = 0, away = 0;
+    {
+        Lock lock(g_lock);
+        if (g_player.valid) {
+            dx = place[0] - g_player.x, dz = place[2] - g_player.z;
+            heading = g_player.heading;
+            away = std::sqrt(dx * dx + dz * dz + (place[1] - g_player.y) * (place[1] - g_player.y));
+            gain *= loudness(away, far_end);
+        }
+    }
+    if (gain > 0.01) play(which, gain, dx, dz, heading);
+    return away;
+}
+
+void on_drink(const swml_event* event, void*)
+{
+    if (!event || !event->data || event->data_size < offsetof(swml_network_message, data)) return;
+    const swml_network_message* message = static_cast<const swml_network_message*>(event->data);
+    if (message->data_size != kDrinkSize || offsetof(swml_network_message, data) + message->data_size > event->data_size) return;
+    if (message->data[0] != kFormat || !g_items.load(std::memory_order_relaxed)) return;
+    float v[3];
+    memcpy(v, message->data + 2, sizeof(v));
+    for (float f : v)
+        if (!std::isfinite(f) || std::fabs(f) > 1.0e6f) return;
+    hello::tell(message->peer);
+    double place[3] = {v[0], v[1], v[2]};
+    bool own = false;
+    {
+        Lock lock(beer::g_beer_lock);
+        own = beer::g_sip_ms && GetTickCount64() - beer::g_sip_ms < kOwnMs;
+    }
+    if (own) {
+        Lock lock(g_lock);
+        if (g_player.valid && std::hypot(place[0] - g_player.x, place[2] - g_player.z) < 1.5) return;
+    }
+    hold::sip_near(place, message->data[1] != 0);
+    play_at(message->data[1] ? kOpen : kSip, kDrinkGain, place, kDrinkFar);
+}
+
+void on_message(const swml_event* event, void*)
+{
+    if (!event || !event->data || event->data_size < offsetof(swml_network_message, data)) return;
+    const swml_network_message* message = static_cast<const swml_network_message*>(event->data);
+    if (message->data_size != kSize || offsetof(swml_network_message, data) + message->data_size > event->data_size) return;
+    if (message->data[0] != kFormat) return;
+    float v[7];
+    memcpy(v, message->data + 1, sizeof(v));
+    for (float f : v)
+        if (!std::isfinite(f)) return;
+    if (std::fabs(v[0]) > 1.0e6f || std::fabs(v[1]) > 1.0e5f || std::fabs(v[2]) > 1.0e6f) return;
+    hello::tell(message->peer);
+    Hit hit{};
+    for (int i = 0; i < 3; ++i) hit.place[i] = v[i], hit.way[i] = v[3 + i];
+    hit.damage = std::clamp(v[6], 1.0f, 100.0f);
+    hit.ms = hit.due_ms = GetTickCount64();
+    hit.bursts = std::clamp(static_cast<int>(std::ceil(hit.damage / kBloodPerBurst)), 1, kBurstsMost);
+    if (g_blood && !g_failed.load(std::memory_order_relaxed)) {
+        Lock lock(g_hits_lock);
+        if (g_hit_count < kMost) g_hits[g_hit_count++] = hit;
+        g_waiting.store(static_cast<int>(g_hit_count), std::memory_order_relaxed);
+    }
+    play_at(kStab, 1.0, hit.place, kFar);
+}
+
+void setup(const uint8_t* begin, const uint8_t* end)
+{
+    bool opening = load_sound(kOpen), sipping = load_sound(kSip);
+    if (!opening || !sipping) slog("beer: a sound could not be read from the mod's files");
+    if (!g_v2) return;
+    swml_handle handle = 0;
+    swml_result r = g_v2->subscribe(g_mod, kDrinkTopic, &on_drink, nullptr, &handle);
+    if (r != SWML_OK) slog("beer: could not listen for %s (%d)", kDrinkTopic, r);
+    r = g_v2->subscribe(g_mod, kTopic, &on_message, nullptr, &handle);
+    if (r != SWML_OK) {
+        slog("knife: could not listen for %s (%d)", kTopic, r);
+        return;
+    }
+    bool sound = load_sound(kStab);
+    slog(sound ? "knife: a stab is heard" : "knife: the stab sound %s wasn't found among the mod's files, so a stab is silent", kSoundFiles[kStab]);
+    const uint8_t* blood = game_rtti::setup(g_api->game_base()) ? find_once(begin, end, kBloodCode) : nullptr;
+    const uint8_t* site = nullptr;
+    int sites = 0;
+    for (const uint8_t* at : find_all(begin, end, kHandOver)) {
+        if (!blood || at + kHandOverCall + 5 > end) continue;
+        int32_t rel = 0;
+        memcpy(&rel, at + kHandOverCall + 1, sizeof(rel));
+        const uint8_t* damage = at + kHandOverCall + 5 + rel;
+        if (damage < begin || damage + kDamageMost > end) continue;
+        bool calls = false;
+        for (const uint8_t* call = damage; call + 5 <= damage + kDamageMost && !calls; ++call) {
+            if (*call != 0xE8) continue;
+            memcpy(&rel, call + 1, sizeof(rel));
+            calls = call + 5 + rel == blood;
+        }
+        if (!calls) continue;
+        site = at;
+        ++sites;
+    }
+    const uint8_t* events = nullptr;
+    if (sites == 1)
+        for (const uint8_t* at : find_all(site > begin + kEventsMost ? site - kEventsMost : begin, site, kEventsCode)) events = at;
+    uint32_t holder = 0;
+    if (site) memcpy(&holder, site + 12, sizeof(holder));
+    if (sites != 1 || !events || holder == 0 || holder > 0x1000000 || site[19] == 0 || site[19] > 0x7F) {
+        slog("knife: the game's blood code wasn't found, so a stab shows no blood");
+        return;
+    }
+    g_holder = holder;
+    g_scene = site[19];
+    g_blood = reinterpret_cast<BloodFn>(const_cast<uint8_t*>(blood));
+    if (!g_api->hook(g_mod, const_cast<uint8_t*>(events), reinterpret_cast<void*>(&events_hook), reinterpret_cast<void**>(&g_events), "server events") || !g_events) {
+        g_blood = nullptr;
+        slog("knife: the game's event code could not be reached, so a stab shows no blood");
+        return;
+    }
+    slog("knife: a stab shows the game's own blood (blood code at game+0x%llx, events at game+0x%llx, scene at +0x%zx +0x%zx)", game_offset(blood),
+         game_offset(events), g_holder, g_scene);
+}
+
+}
+
+namespace tipsy {
+
+const char kMixCode[] =
+    "48 8B C4 48 89 58 08 44 89 48 20 55 56 57 41 54 41 55 41 56 41 57 48 8D 68 ?? 48 81 EC ?? ?? 00 00 0F 29 70 B8 0F 29 78 A8 45 8B E1 4C 8B FA E8 ?? ?? ?? ?? "
+    "48 8B F8 48 89 45 ?? E8 ?? ?? ?? ?? 48 89 45 ?? E8 ?? ?? ?? ?? 44 8B F0 44 2B B7";
+const char kSendCode[] =
+    "48 8B C4 48 89 58 20 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 08 FE FF FF 48 81 EC C0 02 00 00 0F 29 70 B8 0F 29 78 A8 44 0F 29 40 98 44 0F 29 48 88 "
+    "48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 70 01 00 00 4D 8B F8 4C 89 44 24 40 48 8B F2 48 89 54 24 68 4C 8B E9";
+const char kSendKeys[] = "49 8B 85 38 E3 0C 00 49 39 85 F0 02 00 00 0F 85 ?? ?? 00 00 80 B8 61 1A 00 00 00 74 ?? 0F 10 B0 20 1A 00 00";
+const char kSendStick[] = "80 B8 63 1A 00 00 00 74 ?? 0F 10 B0 50 1A 00 00";
+const char kPushCode[] = "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 30 4C 8B F2 48 8B F1 48 8D 59 18";
+const char kLookCode[] = "F3 0F 58 BB 98 0F 00 00 F3 0F 58 B3 9C 0F 00 00 F3 0F 11 BB 98 0F 00 00 F3 0F 11 B3 9C 0F 00 00";
+const char kGameType[] = ".?AUc_game_state_simulation@@";
+const char kKeysType[] = ".?AUc_client_to_server_request_set_input_buttons@@";
+const char kStickType[] = ".?AUc_client_to_server_request_set_input_move@@";
+const char kAllType[] = ".?AUc_client_to_server_request_set_input@@";
+constexpr size_t kGame = 0xCE338, kKeysNew = 0x1A61, kStickNew = 0x1A63, kMap = 0x2B28, kYaw = 0xF98, kPitch = 0xF9C;
+constexpr size_t kEventKeys = 0x10, kEventStick = 0x10, kAllStick = 0x40;
+constexpr size_t kRate = 0xC, kFormatAt = 0x334, kChannels = 0x338;
+constexpr uint32_t kFloat = 5;
+
+using MixFn = void (*)(void*, void*, const void*, uint32_t);
+using SendFn = uintptr_t (*)(void*, void*, void*);
+using PushFn = uintptr_t (*)(void*, void*);
+
+MixFn g_mix = nullptr;
+SendFn g_send = nullptr;
+PushFn g_push = nullptr;
+bool g_look = false;
+drunk::Sound g_sound;
+drunk::Hands g_hands;
+std::atomic<DWORD> g_sender{0};
+std::atomic<bool> g_heard{false}, g_odd{false}, g_slipped{false};
+ULONGLONG g_look_ms = 0;
+drunk::Drift g_drift;
+
+bool is(const void* object, const char* type)
+{
+    const char* name = game_rtti::class_of(object);
+    return name && strcmp(name, type) == 0;
+}
+
+void mix_hook(void* device, void* out, const void* in, uint32_t frames)
+{
+    g_mix(device, out, in, frames);
+    if (!device || !out) return;
+    uint32_t rate = 0, format = 0, channels = 0;
+    memcpy(&rate, static_cast<const uint8_t*>(device) + kRate, 4);
+    memcpy(&format, static_cast<const uint8_t*>(device) + kFormatAt, 4);
+    memcpy(&channels, static_cast<const uint8_t*>(device) + kChannels, 4);
+    if (format != kFloat || channels < 1 || channels > 8 || rate < 8000 || rate > 192000) {
+        g_odd.store(true, std::memory_order_relaxed);
+        return;
+    }
+    double level = beer::level();
+    g_sound.process(static_cast<float*>(out), frames, channels, rate, level);
+    if (level > 0) g_heard.store(true, std::memory_order_relaxed);
+}
+
+uintptr_t send_hook(void* self, void* a, void* queue)
+{
+    double level = beer::level();
+    if (!self || (level <= 0 && g_hands.slip() == drunk::kNone)) return g_send(self, a, queue);
+    uint8_t* game = nullptr;
+    memcpy(&game, static_cast<const uint8_t*>(self) + kGame, sizeof(game));
+    if (g_hands.step(level, GetTickCount64(), hold::on_foot()) && game && is(game, kGameType)) {
+        game[kKeysNew] = 1;
+        game[kStickNew] = 1;
+        g_slipped.store(true, std::memory_order_relaxed);
+    }
+    g_sender.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    uintptr_t result = g_send(self, a, queue);
+    g_sender.store(0, std::memory_order_relaxed);
+    return result;
+}
+
+void change(uint8_t* event)
+{
+    bool keys = is(event, kKeysType), stick = is(event, kStickType), all = is(event, kAllType);
+    if (keys || all) {
+        uint64_t held = 0;
+        memcpy(&held, event + kEventKeys, sizeof(held));
+        held = g_hands.keys(held);
+        memcpy(event + kEventKeys, &held, sizeof(held));
+    }
+    if (stick || all) {
+        float v[2];
+        uint8_t* at = event + (all ? kAllStick : kEventStick);
+        memcpy(v, at, sizeof(v));
+        g_hands.stick(v[0], v[1]);
+        memcpy(at, v, sizeof(v));
+    }
+}
+
+uintptr_t push_hook(void* queue, void* event)
+{
+    DWORD sender = g_sender.load(std::memory_order_relaxed);
+    if (sender && event && g_hands.slip() != drunk::kNone && sender == GetCurrentThreadId()) change(static_cast<uint8_t*>(event));
+    return g_push(queue, event);
+}
+
+void look(uint8_t* state, bool free)
+{
+    if (g_heard.exchange(false, std::memory_order_relaxed)) {
+        static bool said = false;
+        if (!said) slog("beer: what you hear is muffled");
+        said = true;
+    }
+    if (g_odd.exchange(false, std::memory_order_relaxed)) {
+        static bool said = false;
+        if (!said) slog("beer: the game's sound has a form this mod doesn't know, so it is left as it is");
+        said = true;
+    }
+    if (g_slipped.exchange(false, std::memory_order_relaxed)) {
+        static bool said = false;
+        if (!said) slog("beer: your hands slip on the keys");
+        said = true;
+    }
+    ULONGLONG now = GetTickCount64();
+    double dt = g_look_ms ? std::min(static_cast<double>(now - g_look_ms) / 1000.0, 0.1) : 0.0;
+    g_look_ms = now;
+    double level = beer::level();
+    if (!g_look || !free || level <= 0 || dt <= 0) return;
+    drunk::Turn by = g_drift.step(dt);
+    uint8_t* game = state - kMap;
+    if (!is(game, kGameType)) return;
+    float yaw = 0, pitch = 0;
+    memcpy(&yaw, game + kYaw, 4);
+    memcpy(&pitch, game + kPitch, 4);
+    if (!std::isfinite(yaw) || !std::isfinite(pitch) || std::fabs(yaw) > 100.0f || std::fabs(pitch) > 1.3f) return;
+    yaw += static_cast<float>(by.yaw * level);
+    pitch += static_cast<float>(by.pitch * level);
+    memcpy(game + kYaw, &yaw, 4);
+    memcpy(game + kPitch, &pitch, 4);
+}
+
+void setup(const uint8_t* begin, const uint8_t* end)
+{
+    if (!game_rtti::setup(g_api->game_base()) || !game_rtti::vtable(kGameType)) {
+        slog("beer: the game's classes weren't found, so beer only changes the screen");
+        return;
+    }
+    g_look = find_once(begin, end, kLookCode) != nullptr;
+    const uint8_t* mix = find_once(begin, end, kMixCode);
+    bool sound = mix && g_api->hook(g_mod, const_cast<uint8_t*>(mix), reinterpret_cast<void*>(&mix_hook), reinterpret_cast<void**>(&g_mix), "sound mix") && g_mix;
+    const uint8_t *send = find_once(begin, end, kSendCode), *push = find_once(begin, end, kPushCode);
+    bool known = send && push && send + 0x400 < end && find_all(send, send + 0x400, kSendKeys).size() == 1 && find_all(send, send + 0x400, kSendStick).size() == 1 &&
+                 game_rtti::vtable(kKeysType) && game_rtti::vtable(kStickType) && game_rtti::vtable(kAllType);
+    bool hands = known && g_api->hook(g_mod, const_cast<uint8_t*>(push), reinterpret_cast<void*>(&push_hook), reinterpret_cast<void**>(&g_push), "player input event") && g_push;
+    hands = hands && g_api->hook(g_mod, const_cast<uint8_t*>(send), reinterpret_cast<void*>(&send_hook), reinterpret_cast<void**>(&g_send), "player input") && g_send;
+    slog("beer: too much of it changes what you hear: %s, your keys: %s, where you look: %s", sound ? "yes" : "no", hands ? "yes" : "no", g_look ? "yes" : "no");
+}
+
+}
+
+namespace hold {
+
+const char kPoseCode[] =
+    "40 55 57 48 8D AC 24 68 FE FF FF 48 81 EC 98 02 00 00 44 0F 29 9C 24 30 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 E8 00 00 00 48 8B F9 48 81 C1 68 45 00 00 E8";
+const char kTableCode[] = "48 63 C1 48 8D 0D ?? ?? ?? ?? 48 69 C0 C8 00 00 00 48 03 C1 C3";
+const char kCopyCode[] = "48 8D 35 ?? ?? ?? ?? 41 8B 44 36 54 89 87 10 45 00 00 41 8B 84 36 C4 00 00 00 C1 E8 02 24 01 88 87 98 45 00 00";
+const char kHandCode[] = "F3 41 0F 10 44 36 58 F3 41 0F 10 4C 36 5C F3 41 0F 59 54 36 60 F3 0F 11 87 14 45 00 00 F3 0F 11 8F 18 45 00 00 F3 0F 11 97 1C 45 00 00 44 38 BF 38 24 00 00";
+const char kHeldCode[] = "48 8B 97 58 02 00 00 44 38 BA 48 02 00 00 49 8B C7 75 06 8B 82 40 02 00 00 4C 6B E8 1C 49 81 C5 4C 02 00 00 4C 03 EA";
+const char kKickCode[] = "F3 41 0F 10 9F D8 44 00 00 F3 0F 58 58 6C";
+const char kTiltCode[] = "F3 41 0F 10 97 D4 44 00 00 F3 0F 58 50 68";
+const char kAimCode[] = "48 8D B7 20 45 00 00";
+const char kSeatCode[] = "48 83 BF 00 21 00 00 00";
+const char kHoldOnCode[] = "48 83 BF 68 21 00 00 00";
+const char kSolveCode[] = "48 8B D0 48 8B CB E8 ?? ?? ?? ?? 80 BF 98 45 00 00 00";
+const char kPoleCode[] = "F2 44 0F 11 87 C0 47 00 00";
+const char kPickCode[] = "48 63 02 83 F8 21 75 17 83 7A 08 00 B8 E8 07 00 00 41 B8 C8 0B 00 00 41 0F 4E C0 48 03 C1 C3 83 F8 1C 75 0F 48 63 42 08 48 05 7D 01 00 00 48 8D 04 C1 C3 48 05 DC 00 00 00 48 8D 04 C1 C3";
+const char kLoadCode[] = "4D 8D 8D 50 07 00 00 4C 8D 85 ?? ?? ?? ?? 48 8B D6 49 8B CE E8";
+const char kOpenPath[] = "meshes/roadworks_beer_open.mesh";
+const char kPlaceCode[] = "F2 0F 11 8F B0 47 00 00 F2 0F 11 87 A8 47 00 00 F2 0F 11 97 B8 47 00 00";
+const char kSpineCode[] = "4C 8B DC 55 53 57 41 54 49 8D AB 28 FF FF FF 48 81 EC B8 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 48 80 BD 00 01 00 00 00 4D 8B E0 4C 89 4C 24 28 48 8B FA";
+const char kDrawnCode[] = "0F B6 45 80 88 44 24 20 4C 8D 8D ?? ?? ?? ?? 4C 8D 85 ?? ?? ?? ?? 48 8D 95 ?? ?? ?? ?? 49 8B CF E8";
+const char kFigureCode[] = "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 98 78 FF FF B8 88 88 00 00 E8 ?? ?? ?? ?? 48 2B E0";
+constexpr size_t kRow = 200, kMost = 0x40, kSide = 0x54, kHandAt = 0x58, kTurnAt = 0x64, kLeftAt = 0x94, kFlags = 0xC4;
+constexpr size_t kBag = 0x258, kPicked = 0x240, kEmpty = 0x248, kFirst = 0x24C, kStride = 0x1C;
+constexpr size_t kSeat = 0x2100, kHoldOn = 0x2168, kLocal = 0x2438, kKick = 0x44D0, kHand = 0x4514, kAim = 0x4520, kArm = 0x45A8, kChest = 0x4728, kPlace = 0x47A8, kPole = 0x47C0, kSideNow = 0x4510, kRaise = 0x4568, kBothNow = 0x4598;
+constexpr uint32_t kBothHands = 4;
+constexpr int32_t kSmgMost = 40;
+constexpr double kNear = 2.0, kGoneMs = 2000.0, kLateMs = 700.0, kSettledMs = 600.0;
+
+using PoseFn = uintptr_t (*)(void*);
+using SolveFn = uintptr_t (*)(void*, void*);
+using SpineFn = uintptr_t (*)(void*, float*, float*, float*, uint8_t);
+using Word = uint64_t;
+using FigureFn = uintptr_t (*)(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+
+struct Path {
+    const char* data;
+    uint32_t len, cap;
+};
+struct Can {
+    int32_t item;
+    const char* path;
+    double box[3];
+};
+
+const Can kCans[] = {{kBeerFlare, "meshes/equipment_handitem_flaregun_ammo.mesh", {0.065, 0.180, 0.120}}, {kBeerSmg, "meshes/equipment_handitem_smg_ammo.mesh", {0.078, 0.242, 0.031}}};
+constexpr size_t kCanCount = sizeof(kCans) / sizeof(kCans[0]);
+constexpr size_t kBox = 0x18;
+constexpr double kOtherBox = 0.004;
+
+using LoadFn = uintptr_t (*)(void*, void*, const Path*, void**);
+using PickFn = void** (*)(void*, const uint8_t*);
+
+struct Holder {
+    const void* who = nullptr;
+    bool own = false, moved = false;
+    double place[3] = {};
+    double seen = 0, head_back = 0, head_seen = 0;
+    float head[9] = {};
+    uint32_t slot = 0;
+    int32_t left = 0;
+    double left_ms = 0, gone_ms = 0;
+    bool last = false, kept = false;
+    drink::Motion motion;
+};
+
+PoseFn g_pose = nullptr;
+SolveFn g_solve = nullptr;
+SpineFn g_spine = nullptr;
+FigureFn g_figure = nullptr;
+const uint8_t* g_drawn = nullptr;
+LoadFn g_load = nullptr;
+PickFn g_pick = nullptr;
+void* g_open = nullptr;
+std::atomic<void**> g_shut[kCanCount];
+thread_local uint8_t* t_lifted = nullptr;
+thread_local drink::Pose t_pose{};
+thread_local const void* t_posed = nullptr;
+thread_local bool t_drawing = false;
+thread_local uint8_t* t_shown = nullptr;
+uint8_t* g_row = nullptr;
+uint8_t* g_smg_row = nullptr;
+uint8_t g_was[kRow];
+std::atomic<bool> g_on{false}, g_drank{false};
+bool g_gripped = false, g_counted = false;
+std::atomic<ULONGLONG> g_walks_ms{0};
+bool g_strange = false;
+SRWLOCK g_hold_lock = SRWLOCK_INIT;
+Holder g_holders[24];
+
+double clock_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+template <typename T>
+T get(const uint8_t* at)
+{
+    T v;
+    memcpy(&v, at, sizeof(v));
+    return v;
+}
+
+uint8_t* hand_slot(const uint8_t* who, uint32_t* slot)
+{
+    uint8_t* bag = get<uint8_t*>(who + kBag);
+    if (!bag || bag[kEmpty] != 0) return nullptr;
+    *slot = get<uint32_t>(bag + kPicked);
+    return *slot < beer::kSlots ? bag + kFirst + kStride * *slot : nullptr;
+}
+
+void keep_raised(uint8_t* who)
+{
+    float now = get<float>(who + kRaise + 0x14);
+    if (!(now >= 0.0f && now <= 1.0f)) return;
+    const float one = 1.0f, none = 0.0f;
+    memcpy(who + kRaise + 0x10, &one, 4);
+    memcpy(who + kRaise + 0x14, &one, 4);
+    memcpy(who + kRaise + 0x20, &one, 4);
+    memcpy(who + kRaise + 0x24, &none, 4);
+}
+
+void place_hand(uint8_t* who)
+{
+    uint32_t slot = 0;
+    const uint8_t* item = hand_slot(who, &slot);
+    bool here = item && beer::is(get<int32_t>(item));
+    double now = clock_ms();
+    Lock lock(g_hold_lock);
+    Holder *mine = nullptr, *spare = nullptr;
+    for (Holder& h : g_holders) {
+        if (h.who == who) mine = &h;
+        else if (!h.who || now - h.seen > kGoneMs) spare = &h;
+    }
+    bool kept = false;
+    if (!here) {
+        if (!mine) return;
+        bool away = item && slot == mine->slot && get<int32_t>(item) == 0 && get<uint64_t>(who + kSeat) == 0 && get<uint64_t>(who + kHoldOn) == 0;
+        if (away && mine->gone_ms <= 0.0) mine->gone_ms = now;
+        kept = away && mine->last && mine->motion.busy(now);
+        bool late = away && !mine->last && mine->left == 1 && now - mine->gone_ms < kLateMs;
+        if (!kept) {
+            if (mine->moved) memset(who + kKick, 0, 12);
+            mine->moved = false;
+            mine->kept = false;
+            mine->head_back = 0.0;
+            if (late) {
+                mine->seen = now;
+                memcpy(mine->place, who + kPlace, sizeof(mine->place));
+            } else {
+                *mine = Holder{};
+            }
+            return;
+        }
+    }
+    if (!mine) {
+        if (!spare) return;
+        mine = spare;
+        *mine = Holder{};
+        mine->who = who;
+    }
+    if (here) {
+        int32_t left = get<int32_t>(item + 8);
+        if (slot != mine->slot || mine->gone_ms > 0.0 || left > mine->left) mine->last = false;
+        if (mine->left && slot == mine->slot && left != mine->left) mine->left_ms = now;
+        mine->slot = slot;
+        mine->left = left;
+        mine->gone_ms = 0.0;
+    }
+    mine->kept = kept;
+    mine->own = who[kLocal] != 0;
+    mine->seen = now;
+    memcpy(mine->place, who + kPlace, sizeof(mine->place));
+    double amount = mine->motion.step(now);
+    mine->head_back = 0.0;
+    if (kept) {
+        const uint8_t* row = beer::is(kBeerSmg) ? g_smg_row : g_row;
+        memcpy(who + kSideNow, row + kSide, 4);
+        memcpy(who + kHand, row + kHandAt, 12);
+        who[kBothNow] = 0;
+        keep_raised(who);
+    }
+    if (amount <= 0.0) {
+        if (mine->moved) memset(who + kKick, 0, 12);
+        mine->moved = false;
+        return;
+    }
+    float aim[9], shoulder[3];
+    double chest[16];
+    memcpy(aim, who + kAim, sizeof(aim));
+    memcpy(shoulder, who + kArm + 48, sizeof(shoulder));
+    memcpy(chest, who + kChest, sizeof(chest));
+    bool smg = beer::is(kBeerSmg);
+    const uint8_t* row = smg ? g_smg_row : g_row;
+    float rest[3], turn[3];
+    memcpy(rest, row + kHandAt, sizeof(rest));
+    memcpy(turn, row + kTurnAt, sizeof(turn));
+    drink::Pose p{};
+    drink::Turn face;
+    if (now - mine->head_seen > 300.0 || !drink::face_from(aim, chest, mine->head, &face)) face = drink::face_from(aim);
+    if (!drink::pose(amount, aim, chest, shoulder, face, rest, turn, smg, &p)) return;
+    memcpy(who + kHand, p.hand, sizeof(p.hand));
+    memcpy(who + kKick, p.kick, sizeof(p.kick));
+    mine->moved = true;
+    mine->head_back = p.head_back;
+    t_lifted = who;
+    t_pose = p;
+    g_drank.store(true, std::memory_order_relaxed);
+}
+
+uintptr_t solve_hook(void* arm, void* aim)
+{
+    uint8_t* who = t_lifted;
+    if (who && arm == who + kArm) {
+        float way[9], shoulder[3];
+        double chest[16], pole[3];
+        memcpy(way, who + kAim, sizeof(way));
+        memcpy(shoulder, who + kArm + 48, sizeof(shoulder));
+        memcpy(chest, who + kChest, sizeof(chest));
+        memcpy(pole, who + kPole, sizeof(pole));
+        drink::bend(t_pose, way, chest, shoulder, pole);
+        memcpy(who + kPole, pole, sizeof(pole));
+    }
+    return g_solve(arm, aim);
+}
+
+void show_kept(const uint8_t* who)
+{
+    uint32_t slot = 0;
+    uint8_t* item = hand_slot(who, &slot);
+    if (!item || get<int32_t>(item) != 0) return;
+    double now = clock_ms();
+    bool kept = false;
+    {
+        Lock lock(g_hold_lock);
+        for (const Holder& h : g_holders)
+            if (h.who == who && h.kept && h.slot == slot && now - h.seen < 300.0) kept = true;
+    }
+    if (!kept) return;
+    const int32_t id = beer::is(kBeerSmg) ? kBeerSmg : kBeerFlare, none = 0;
+    memcpy(item + 8, &none, 4);
+    memcpy(item, &id, 4);
+    t_shown = item;
+}
+
+uintptr_t figure_hook(Word a, Word b, Word c, Word d, Word e, Word f, Word g, Word h, Word i, Word j, Word k, Word l, Word m, Word n, Word o)
+{
+    bool was_drawing = t_drawing;
+    uint8_t* was_shown = t_shown;
+    t_drawing = true;
+    t_shown = nullptr;
+    uintptr_t result = g_figure(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o);
+    if (t_shown && beer::is(get<int32_t>(t_shown)) && get<int32_t>(t_shown + 8) == 0) {
+        const int32_t none = 0;
+        memcpy(t_shown, &none, 4);
+    }
+    t_shown = was_shown;
+    t_drawing = was_drawing;
+    return result;
+}
+
+uintptr_t spine_hook(void* who, float* stomach, float* chest, float* head, uint8_t still)
+{
+    const uint8_t* caller = static_cast<const uint8_t*>(_ReturnAddress());
+    uintptr_t result = g_spine(who, stomach, chest, head, still);
+    bool drawn = caller == g_drawn;
+    if (who && head && who == t_posed) {
+        double now = clock_ms();
+        Lock lock(g_hold_lock);
+        for (Holder& h : g_holders)
+            if (h.who == who) {
+                memcpy(h.head, head, sizeof(h.head));
+                h.head_seen = now;
+            }
+        return result;
+    }
+#ifdef ROADWORKS_CLIENT_TEST
+    drawn = true;
+#endif
+    if (!drawn || !who || !head || !g_on.load(std::memory_order_relaxed)) return result;
+    if (t_drawing && !t_shown) show_kept(static_cast<const uint8_t*>(who));
+    double back = 0.0, now = clock_ms();
+    {
+        Lock lock(g_hold_lock);
+        for (const Holder& h : g_holders)
+            if (h.who == who && now - h.seen < 300.0) back = h.head_back;
+    }
+    if (back > 0.0) drink::lean_head(back, head);
+    return result;
+}
+
+uintptr_t load_hook(void* meshes, void* files, const Path* path, void** out)
+{
+    size_t which = 0;
+    while (which < kCanCount && !(path && path->data && path->len == strlen(kCans[which].path) && memcmp(path->data, kCans[which].path, path->len) == 0)) ++which;
+    uintptr_t result = g_load(meshes, files, path, out);
+    if (which < kCanCount) {
+        g_shut[which].store(nullptr, std::memory_order_release);
+        g_open = nullptr;
+        Path open{kOpenPath, sizeof(kOpenPath) - 1, sizeof(kOpenPath)};
+        g_load(meshes, files, &open, &g_open);
+        g_shut[which].store(out, std::memory_order_release);
+    }
+    return result;
+}
+
+bool usable(const void* mesh)
+{
+    if (!mesh) return false;
+    const uint8_t* m = get<const uint8_t*>(static_cast<const uint8_t*>(mesh));
+    return m && m[0] == 1 && get<uint32_t>(m + 0x10) > 0;
+}
+
+bool other_model(size_t which)
+{
+    __try {
+        void** at = g_shut[which].load(std::memory_order_acquire);
+        if (!at || !usable(*at)) return false;
+        const uint8_t* mesh = get<const uint8_t*>(static_cast<const uint8_t*>(*at));
+        double off = 0.0;
+        for (size_t i = 0; i < 3; ++i) {
+            double wide = std::fabs(get<double>(mesh + kBox + 24 + i * 8) - get<double>(mesh + kBox + i * 8));
+            if (!(wide > 0.0 && wide < 2.0)) return false;
+            off = std::max(off, std::fabs(wide - kCans[which].box[i]));
+        }
+        return off > kOtherBox;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int32_t beer_here()
+{
+    if (!g_load) return kBeerSmg;
+    for (size_t i = kCanCount; i-- > 0;)
+        if (other_model(i)) return kCans[i].item;
+    return 0;
+}
+
+void** pick_hook(void* shelf, const uint8_t* item)
+{
+    void** mesh = g_pick(shelf, item);
+    if (!item || !beer::is(get<int32_t>(item)) || !g_on.load(std::memory_order_relaxed)) return mesh;
+    int32_t left = get<int32_t>(item + 8);
+    size_t which = get<int32_t>(item) == kCans[0].item ? 0 : 1;
+    if (left < 0 || left >= beer::kRounds || mesh != g_shut[which].load(std::memory_order_acquire) || !usable(g_open)) return mesh;
+    return &g_open;
+}
+
+bool on_foot()
+{
+    ULONGLONG last = g_walks_ms.load(std::memory_order_relaxed);
+    return last && GetTickCount64() - last < 300;
+}
+
+uintptr_t pose_hook(void* who)
+{
+    const uint8_t* body = static_cast<const uint8_t*>(who);
+    if (body && body[kLocal] != 0) g_walks_ms.store(get<uint64_t>(body + kSeat) == 0 && get<uint64_t>(body + kHoldOn) == 0 ? GetTickCount64() : 0, std::memory_order_relaxed);
+    if (who && g_on.load(std::memory_order_relaxed)) place_hand(static_cast<uint8_t*>(who));
+    t_posed = who;
+    uintptr_t result = g_pose(who);
+    t_posed = nullptr;
+    t_lifted = nullptr;
+    return result;
+}
+
+void sip_own(bool fresh, bool last)
+{
+    double now = clock_ms();
+    Lock lock(g_hold_lock);
+    for (Holder& h : g_holders)
+        if (h.who && h.own && now - h.seen < kGoneMs) {
+            h.motion.sip(now, fresh);
+            h.last = last;
+        }
+}
+
+void sip_near(const double* place, bool fresh)
+{
+    double now = clock_ms(), best = kNear;
+    Lock lock(g_hold_lock);
+    Holder* nearest = nullptr;
+    for (Holder& h : g_holders) {
+        if (!h.who || h.own || now - h.seen > kGoneMs) continue;
+        double d = std::hypot(h.place[0] - place[0], h.place[2] - place[2]);
+        if (std::fabs(h.place[1] - place[1]) > 3.0 || !(d < best)) continue;
+        best = d;
+        nearest = &h;
+    }
+    if (!nearest) return;
+    nearest->motion.sip(now, fresh);
+    nearest->last = nearest->gone_ms > 0.0 || (nearest->left == 1 && now - nearest->left_ms > kSettledMs);
+}
+
+void grip(bool want);
+
+void count(bool want)
+{
+    if (want == g_counted) return;
+    int32_t from = want ? kSmgMost : beer::kRounds, to = want ? beer::kRounds : kSmgMost;
+    if (get<int32_t>(g_smg_row + kMost) == from) {
+        memcpy(g_smg_row + kMost, &to, sizeof(to));
+        g_counted = want;
+    } else if (!want) {
+        g_counted = false;
+    }
+}
+
+void tick()
+{
+    bool want = g_items.load(std::memory_order_relaxed) && on_roadworks();
+    int32_t item = want ? beer_here() : 0;
+    if (g_beer_item.exchange(item, std::memory_order_relaxed) != item && item) {
+        static int32_t told = 0;
+        if (told != item) slog("beer: this server's beer is item %d", item);
+        told = item;
+    }
+    if (!g_row) return;
+    if (g_drank.exchange(false, std::memory_order_relaxed)) {
+        static bool said = false;
+        if (!said) slog("beer: a can is lifted to the mouth");
+        said = true;
+    }
+    grip(item == kBeerFlare);
+    bool smg = item == kBeerSmg;
+    count(smg);
+    if (smg) {
+        float hand[3], left[3];
+        memcpy(hand, g_smg_row + kHandAt, sizeof(hand));
+        memcpy(left, g_smg_row + kLeftAt, sizeof(left));
+        smg = !(get<uint32_t>(g_smg_row + kFlags) & kBothHands) && get<float>(g_smg_row + kSide) == 1.0f && std::fabs(hand[0]) < 0.1f && hand[2] > 0.2f && hand[2] < 0.4f && left[0] == 0.0f;
+        static bool said = false;
+        if (!said) slog(smg ? "beer: the game holds it in one hand here" : "beer: the game holds this item in another way than this mod knows, so it is left as it is");
+        said = true;
+    }
+    g_on.store(smg || g_gripped, std::memory_order_relaxed);
+}
+
+void grip(bool want)
+{
+    if (want == g_gripped) return;
+    if (!want) {
+        memcpy(g_row + kFlags, g_was + kFlags, 4);
+        memcpy(g_row + kLeftAt, g_was + kLeftAt, 12);
+        memcpy(g_row + kSide, g_was + kSide, 28);
+        g_gripped = false;
+        return;
+    }
+    if (g_strange) return;
+    memcpy(g_was, g_row, sizeof(g_was));
+    uint32_t flags = get<uint32_t>(g_was + kFlags);
+    float side = get<float>(g_was + kSide), right = get<float>(g_was + kHandAt), left = get<float>(g_was + kLeftAt);
+    if (!(flags & kBothHands) || side != 0.0f || !(right > 0.05f && right < 0.2f) || !(left < -0.1f && left > -0.4f)) {
+        slog("beer: the game holds this item in another way than this mod knows, so it is left as it is");
+        g_strange = true;
+        return;
+    }
+    const float one = 1.0f;
+    memcpy(g_row + kSide, &one, 4);
+    memcpy(g_row + kHandAt, drink::kGrip, 12);
+    memcpy(g_row + kTurnAt, drink::kGripTurn, 12);
+    memset(g_row + kLeftAt, 0, 12);
+    flags &= ~kBothHands;
+    memcpy(g_row + kFlags, &flags, 4);
+    g_gripped = true;
+    static bool said = false;
+    if (!said) slog("beer: held in one hand on this server");
+    said = true;
+}
+
+void setup(const uint8_t* begin, const uint8_t* end)
+{
+    auto target = [](const uint8_t* at, size_t skip) { return at + skip + 4 + get<int32_t>(at + skip); };
+    const uint8_t *pose = find_once(begin, end, kPoseCode), *table = find_once(begin, end, kTableCode), *copy = find_once(begin, end, kCopyCode);
+    bool known = pose && table && copy && target(table, 6) == target(copy, 3) && pose + 0x1000 < end && copy + 0x200 < end;
+    known = known && find_all(copy, copy + 0x200, kHandCode).size() == 1 && find_once(begin, end, kHeldCode) && find_once(begin, end, kKickCode) && find_once(begin, end, kTiltCode);
+    known = known && !find_all(pose, pose + 0x1000, kAimCode).empty() && find_all(pose, pose + 0x1000, kPlaceCode).size() == 1;
+    known = known && !find_all(pose, pose + 0x1000, kSeatCode).empty() && !find_all(pose, pose + 0x1000, kHoldOnCode).empty();
+    if (!known || !g_api->hook(g_mod, const_cast<uint8_t*>(pose), reinterpret_cast<void*>(&pose_hook), reinterpret_cast<void**>(&g_pose), "arm pose") || !g_pose) {
+        slog("beer: the way the game holds items wasn't found, so beer stays in both hands");
+        return;
+    }
+    g_row = const_cast<uint8_t*>(target(table, 6)) + kRow * kBeerFlare;
+    g_smg_row = const_cast<uint8_t*>(target(table, 6)) + kRow * kBeerSmg;
+    item_names::rows(const_cast<uint8_t*>(target(table, 6)), kRow);
+    std::vector<const uint8_t*> call = find_all(pose, pose + 0x1000, kSolveCode);
+    const uint8_t* solve = call.size() == 1 && find_all(pose, pose + 0x1000, kPoleCode).size() == 1 ? target(call[0], 7) : nullptr;
+    if (!solve || solve < begin || solve >= end || !g_api->hook(g_mod, const_cast<uint8_t*>(solve), reinterpret_cast<void*>(&solve_hook), reinterpret_cast<void**>(&g_solve), "arm solver") || !g_solve)
+        slog("beer: the way the game bends the elbow wasn't found, so the elbow stays as the game has it");
+    const uint8_t *spine = find_once(begin, end, kSpineCode), *drawn = find_once(begin, end, kDrawnCode);
+    if (!spine || !drawn || target(drawn, 33) != spine || !g_api->hook(g_mod, const_cast<uint8_t*>(spine), reinterpret_cast<void*>(&spine_hook), reinterpret_cast<void**>(&g_spine), "head turn") || !g_spine)
+        slog("beer: the way the game turns the head wasn't found, so the head doesn't lean back while drinking");
+    else
+        g_drawn = drawn + 37;
+    const uint8_t* figure = g_drawn ? find_once(begin, end, kFigureCode) : nullptr;
+    if (!figure || g_drawn < figure || g_drawn - figure > 0x4000 || !g_api->hook(g_mod, const_cast<uint8_t*>(figure), reinterpret_cast<void*>(&figure_hook), reinterpret_cast<void**>(&g_figure), "character drawing") || !g_figure)
+        slog("beer: the way the game draws a character wasn't found, so the can is gone before the last sip ends");
+    const uint8_t *pick = find_once(begin, end, kPickCode), *call_load = find_once(begin, end, kLoadCode), *load = call_load ? target(call_load, 21) : nullptr;
+    if (!pick || !load || load < begin || load >= end || !g_api->hook(g_mod, const_cast<uint8_t*>(load), reinterpret_cast<void*>(&load_hook), reinterpret_cast<void**>(&g_load), "model loader") || !g_load ||
+        !g_api->hook(g_mod, const_cast<uint8_t*>(pick), reinterpret_cast<void*>(&pick_hook), reinterpret_cast<void**>(&g_pick), "held model") || !g_pick)
+        slog("beer: the way the game picks the model in the hand wasn't found, so the can doesn't pop open");
+    slog("beer: one hand and drinking are ready (arm pose at game+0x%llx, items at game+0x%llx)", game_offset(pose), game_offset(target(table, 6)));
 }
 
 }
@@ -1749,15 +2991,83 @@ bool setup()
 
 }
 
+namespace party_routes {
+
+const char kTopic[] = "roadworks_core.party_routes";
+const ULONGLONG kFreshMs = 10000;
+const size_t kEach = 20, kMost = 7;
+
+struct Leg {
+    double fx = 0, fz = 0, tx = 0, tz = 0;
+    uint8_t r = 255, g = 255, b = 255;
+};
+
+swml_handle g_handle = 0;
+SRWLOCK g_legs_lock = SRWLOCK_INIT;
+Leg g_legs[kMost];
+int g_leg_count = 0;
+ULONGLONG g_received_ms = 0;
+std::atomic<bool> g_said{false};
+
+void on_message(const swml_event* event, void*)
+{
+    if (!event || !event->data || event->data_size < offsetof(swml_network_message, data)) return;
+    auto message = static_cast<const swml_network_message*>(event->data);
+    if (message->data_size < 1 || message->data_size > SWML_NET_MAX_PAYLOAD) return;
+    if (offsetof(swml_network_message, data) + message->data_size > event->data_size) return;
+    size_t count = message->data[0];
+    if (count > kMost || message->data_size != 1 + count * kEach) return;
+    Leg legs[kMost];
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* at = message->data + 1 + i * kEach;
+        float v[4];
+        memcpy(v, at, sizeof(v));
+        for (float f : v)
+            if (!std::isfinite(f) || std::fabs(f) > 1e6f) return;
+        legs[i].fx = v[0], legs[i].fz = v[1], legs[i].tx = v[2], legs[i].tz = v[3];
+        legs[i].r = at[16], legs[i].g = at[17], legs[i].b = at[18];
+    }
+    hello::tell(message->peer);
+    {
+        Lock lock(g_legs_lock);
+        for (size_t i = 0; i < count; ++i) g_legs[i] = legs[i];
+        g_leg_count = static_cast<int>(count);
+        g_received_ms = GetTickCount64();
+    }
+    if (count > 0 && !g_said.exchange(true)) slog("party: the server sends where your party's members are going");
+}
+
+int current(Leg* out)
+{
+    Lock lock(g_legs_lock);
+    if (g_leg_count == 0 || GetTickCount64() - g_received_ms > kFreshMs) return 0;
+    for (int i = 0; i < g_leg_count; ++i) out[i] = g_legs[i];
+    return g_leg_count;
+}
+
+bool setup()
+{
+    if (!g_v2) return false;
+    return g_v2->subscribe(g_mod, kTopic, &on_message, nullptr, &g_handle) == SWML_OK;
+}
+
+}
+
 namespace routes {
 
 struct Done {
     minimap::Mark marks[minimap::kMaxMarks];
     int count = 0;
+    party_routes::Leg legs[party_routes::kMost];
+    int leg_count = 0;
     double x = 0, z = 0;
+    bool pinned = false;
+    double pin_x = 0, pin_z = 0;
     unsigned version = 0;
     bool any = false;
 };
+
+const uint8_t kPinGrey = 90;
 
 std::shared_ptr<const std::vector<minimap::Line>> g_lines;
 std::atomic<bool> g_said{false};
@@ -1778,7 +3088,9 @@ void update(route::Graph& graph, unsigned version, Done& done)
     }
     minimap::Mark marks[minimap::kMaxMarks];
     int count = waypoints::current(marks);
-    if (count == 0 || graph.size() == 0 || g_paused.load()) {
+    party_routes::Leg legs[party_routes::kMost];
+    int leg_count = party_routes::current(legs);
+    if ((count == 0 && leg_count == 0 && !p.pinned) || graph.size() == 0 || g_paused.load()) {
         if (done.any) {
             publish(nullptr);
             done = Done{};
@@ -1786,12 +3098,31 @@ void update(route::Graph& graph, unsigned version, Done& done)
         return;
     }
     if (!p.valid || GetTickCount64() - p.seen_ms > 500) return;
-    bool same = done.any && done.count == count && done.version == version && std::hypot(p.x - done.x, p.z - done.z) < 10.0;
+    bool same = done.any && done.count == count && done.leg_count == leg_count && done.version == version && std::hypot(p.x - done.x, p.z - done.z) < 10.0 &&
+                done.pinned == p.pinned && (!p.pinned || (done.pin_x == p.pin_x && done.pin_z == p.pin_z));
+    for (int i = 0; same && i < leg_count; ++i)
+        same = legs[i].tx == done.legs[i].tx && legs[i].tz == done.legs[i].tz && legs[i].r == done.legs[i].r && legs[i].g == done.legs[i].g &&
+               legs[i].b == done.legs[i].b && std::hypot(legs[i].fx - done.legs[i].fx, legs[i].fz - done.legs[i].fz) < 10.0;
     for (int i = 0; same && i < count; ++i)
         same = marks[i].x == done.marks[i].x && marks[i].z == done.marks[i].z && marks[i].r == done.marks[i].r && marks[i].g == done.marks[i].g &&
                marks[i].b == done.marks[i].b;
     if (same) return;
     auto lines = std::make_shared<std::vector<minimap::Line>>();
+    size_t pins = 0;
+    if (p.pinned && std::hypot(p.pin_x - p.x, p.pin_z - p.z) >= 30.0) {
+        minimap::Line line;
+        line.tx = p.pin_x;
+        line.tz = p.pin_z;
+        line.r = line.g = line.b = kPinGrey;
+        line.own = true;
+        if (!graph.find(p.x, p.y, p.z, p.pin_x, p.pin_z, line.xz, line.half) || line.xz.size() < 4) {
+            line.xz = {static_cast<float>(p.x), static_cast<float>(p.z), static_cast<float>(p.pin_x), static_cast<float>(p.pin_z)};
+            line.half = {0.0f, 0.0f};
+            line.plain = true;
+        }
+        lines->push_back(std::move(line));
+        ++pins;
+    }
     for (int i = 0; i < count; ++i) {
         if (std::hypot(marks[i].x - p.x, marks[i].z - p.z) < 30.0) continue;
         minimap::Line line;
@@ -1802,12 +3133,33 @@ void update(route::Graph& graph, unsigned version, Done& done)
         line.b = marks[i].b;
         if (graph.find(p.x, p.y, p.z, marks[i].x, marks[i].z, line.xz, line.half) && line.xz.size() >= 4) lines->push_back(std::move(line));
     }
-    if (!lines->empty() && !g_said.exchange(true)) slog("routes: the way to your job is drawn along the roads");
+    if (lines->size() > pins && !g_said.exchange(true)) slog("routes: the way to your job is drawn along the roads");
+    for (int i = 0; i < leg_count; ++i) {
+        if (std::hypot(legs[i].tx - legs[i].fx, legs[i].tz - legs[i].fz) < 30.0) continue;
+        minimap::Line line;
+        line.tx = legs[i].tx;
+        line.tz = legs[i].tz;
+        line.r = legs[i].r;
+        line.g = legs[i].g;
+        line.b = legs[i].b;
+        line.loose = true;
+        if (!graph.find(legs[i].fx, NAN, legs[i].fz, legs[i].tx, legs[i].tz, line.xz, line.half) || line.xz.size() < 4) {
+            line.xz = {static_cast<float>(legs[i].fx), static_cast<float>(legs[i].fz), static_cast<float>(legs[i].tx), static_cast<float>(legs[i].tz)};
+            line.half = {0.0f, 0.0f};
+            line.plain = true;
+        }
+        lines->push_back(std::move(line));
+    }
     publish(lines);
     for (int i = 0; i < count; ++i) done.marks[i] = marks[i];
+    for (int i = 0; i < leg_count; ++i) done.legs[i] = legs[i];
+    done.leg_count = leg_count;
     done.count = count;
     done.x = p.x;
     done.z = p.z;
+    done.pinned = p.pinned;
+    done.pin_x = p.pin_x;
+    done.pin_z = p.pin_z;
     done.version = version;
     done.any = true;
 }
@@ -1859,6 +3211,7 @@ DWORD WINAPI file_thread(void*)
         Settings s = read_settings();
         g_hide_clock.store(s.hide_clock, std::memory_order_relaxed);
         g_items.store(s.items, std::memory_order_relaxed);
+        knife::g_volume.store(static_cast<int>(s.knife_volume), std::memory_order_relaxed);
         g_server_temperature.store(s.server_temperature, std::memory_order_relaxed);
         {
             Lock lock(g_lock);
@@ -1879,8 +3232,8 @@ DWORD WINAPI file_thread(void*)
             graph.build(tiles, ground);
             ++graph_version;
             if (count > 0)
-                slog("routes: %zu road cells, %zu with a height from %d map files, %zu with a bridge or tunnel, %zu on a one-way road, %zu underpasses, %zu at 130 km/h, %zu at 50, %d parts, read in %llu ms",
-                     graph.road_cells(), graph.measured_cells(), ground.files, graph.stacked_cells(), graph.one_way_cells(), graph.tunnels(), graph.highway_cells(), graph.town_cells(), graph.parts(),
+                slog("routes: %zu road cells, %zu with a height from %d map files, %zu with a bridge or tunnel, %zu on a one-way road, %zu underpasses, %zu tunnels, %zu cells of dirt road, %zu roundabouts, %zu at 130 km/h, %zu at 50, %d parts, read in %llu ms",
+                     graph.road_cells(), graph.measured_cells(), ground.files, graph.stacked_cells(), graph.one_way_cells(), graph.tunnels(), graph.bores_linked(), graph.dirt_cells(), graph.roundabouts(), graph.highway_cells(), graph.town_cells(), graph.parts(),
                      static_cast<unsigned long long>(GetTickCount64() - began));
             if (count > 0)
                 slog("minimap: %d map tiles from %ls and %d of the game's own, %zu triangles", count, from.c_str(), base, vertices.size() / 3);
@@ -1910,13 +3263,14 @@ struct Slot {
     ULONGLONG used_ms = 0;
 };
 
-void on_present(void* hdc, void*)
+std::atomic<bool> g_map_done{false};
+
+Slot* drawing_slot()
 {
     static Slot slots[4];
-    static bool reported = false;
 
     HGLRC current = wglGetCurrentContext();
-    if (!current || !hdc) return;
+    if (!current) return nullptr;
     Slot* slot = nullptr;
     Slot* oldest = &slots[0];
     for (Slot& s : slots) {
@@ -1936,14 +3290,80 @@ void on_present(void* hdc, void*)
             std::wstring ui = g_game_tiles + L"\\..\\..\\graphics\\ui\\";
             slot->painter->add(ui + L"gameicons3\\atlas_gameicons3.txtr", ui + L"gameicons3\\atlas_gameicons3.xml", "knife, traffic cone and wheat icons",
                                {{"item_whistle", &icons::knife}, {"item_c4", &icons::cone}, {kWheatTile, &icons::wheat}});
+            slot->painter->add(ui + L"gameicons3\\atlas_gameicons3.txtr", ui + L"gameicons3\\atlas_gameicons3.xml", "beer icon in place of flaregun ammo", {{"item_flaregun_ammo", &icons::beer}}, kBeerFlare);
+            slot->painter->add(ui + L"gameicons3\\atlas_gameicons3.txtr", ui + L"gameicons3\\atlas_gameicons3.xml", "beer icon in place of SMG ammo", {{"item_smg_ammo", &icons::beer}}, kBeerSmg);
         }
         slot->context = current;
         slot->version = 0;
     }
     slot->used_ms = GetTickCount64();
-    minimap::Renderer* renderer = slot->renderer;
-    slot->painter->frame(g_items.load(std::memory_order_relaxed) && on_roadworks());
+    return slot;
+}
 
+void draw_big_map(minimap::Renderer* renderer, const Player& p, const std::shared_ptr<const std::vector<minimap::Line>>& lines, int width, int height, bool in_place)
+{
+    minimap::Mark marks[minimap::kMaxMarks];
+    int count = waypoints::current(marks);
+    bool loose = false;
+    if (lines)
+        for (const minimap::Line& line : *lines) loose = loose || line.loose || line.own;
+    if (count == 0 && !loose) return;
+    static int told = 0;
+    if (!minimap::map_view_ok(p.map_view, width, height)) {
+        if (told != 2) slog("routes: the big map's view does not read as expected, so no routes are drawn on it");
+        told = 2;
+        return;
+    }
+    std::vector<minimap::Line> straight;
+    for (int i = 0; i < count; ++i) {
+        bool routed = false;
+        if (lines)
+            for (const minimap::Line& line : *lines)
+                routed = routed || (line.xz.size() >= 4 && std::fabs(marks[i].x - line.tx) < 1.0 && std::fabs(marks[i].z - line.tz) < 1.0);
+        if (routed || std::hypot(marks[i].x - p.x, marks[i].z - p.z) < 30.0) continue;
+        minimap::Line line;
+        line.xz = {static_cast<float>(p.x), static_cast<float>(p.z), static_cast<float>(marks[i].x), static_cast<float>(marks[i].z)};
+        line.half = {0.0f, 0.0f};
+        line.tx = marks[i].x, line.tz = marks[i].z;
+        line.r = marks[i].r, line.g = marks[i].g, line.b = marks[i].b;
+        straight.push_back(std::move(line));
+    }
+    std::vector<minimap::Vertex> shapes;
+    if (lines) minimap::Renderer::map_shapes(shapes, *lines, marks, count, p.x, p.z, p.map_view, width, height);
+    minimap::Renderer::map_shapes(shapes, straight, marks, count, p.x, p.z, p.map_view, width, height);
+    if (!shapes.empty() && told != 1) {
+        slog("routes: the way to your job is drawn on the big map too");
+        told = 1;
+    }
+    renderer->overlay(width, height, shapes, in_place);
+}
+
+void map_state::over_map()
+{
+    Settings s;
+    Player p;
+    std::shared_ptr<const std::vector<minimap::Line>> lines;
+    {
+        Lock lock(g_lock);
+        s = g_settings;
+        p = g_player;
+        lines = routes::g_lines;
+    }
+    if (!s.map_routes || !p.valid || p.photo || !p.map_open || GetTickCount64() - p.seen_ms > 500) return;
+    GLint area[4] = {};
+    glGetIntegerv(GL_VIEWPORT, area);
+    if (area[2] < 64 || area[3] < 64) return;
+    Slot* slot = drawing_slot();
+    if (!slot || slot->renderer->failed()) return;
+    draw_big_map(slot->renderer, p, lines, area[2], area[3], true);
+    g_map_done.store(true, std::memory_order_relaxed);
+}
+
+void draw_screen(void* hdc, Slot* slot, bool map_done)
+{
+    static bool reported = false;
+
+    minimap::Renderer* renderer = slot->renderer;
     Settings s;
     Player p;
     std::shared_ptr<const std::vector<minimap::Line>> lines;
@@ -1972,37 +3392,7 @@ void on_present(void* hdc, void*)
     if (p.map_open) {
         int width = rect.right - rect.left, height = rect.bottom - rect.top;
         if (!s.map_routes || width < 64 || height < 64) return;
-        minimap::Mark marks[minimap::kMaxMarks];
-        int count = waypoints::current(marks);
-        if (count == 0) return;
-        static int told = 0;
-        if (!minimap::map_view_ok(p.map_view, width, height)) {
-            if (told != 2) slog("routes: the big map's view does not read as expected, so no routes are drawn on it");
-            told = 2;
-            return;
-        }
-        std::vector<minimap::Line> straight;
-        for (int i = 0; i < count; ++i) {
-            bool routed = false;
-            if (lines)
-                for (const minimap::Line& line : *lines)
-                    routed = routed || (line.xz.size() >= 4 && std::fabs(marks[i].x - line.tx) < 1.0 && std::fabs(marks[i].z - line.tz) < 1.0);
-            if (routed || std::hypot(marks[i].x - p.x, marks[i].z - p.z) < 30.0) continue;
-            minimap::Line line;
-            line.xz = {static_cast<float>(p.x), static_cast<float>(p.z), static_cast<float>(marks[i].x), static_cast<float>(marks[i].z)};
-            line.half = {0.0f, 0.0f};
-            line.tx = marks[i].x, line.tz = marks[i].z;
-            line.r = marks[i].r, line.g = marks[i].g, line.b = marks[i].b;
-            straight.push_back(std::move(line));
-        }
-        std::vector<minimap::Vertex> shapes;
-        if (lines) minimap::Renderer::map_shapes(shapes, *lines, marks, count, p.x, p.z, p.map_view, width, height);
-        minimap::Renderer::map_shapes(shapes, straight, marks, count, p.x, p.z, p.map_view, width, height);
-        if (!shapes.empty() && told != 1) {
-            slog("routes: the way to your job is drawn on the big map too");
-            told = 1;
-        }
-        renderer->overlay(width, height, shapes);
+        if (!map_done) draw_big_map(renderer, p, lines, width, height, false);
         return;
     }
     if (!s.enabled) return;
@@ -2032,7 +3422,56 @@ void on_present(void* hdc, void*)
     view.margin_y = s.margin_y / 100.0;
     view.opacity = s.opacity / 100.0;
     view.mark_count = waypoints::current(view.marks);
+    party_routes::Leg legs[party_routes::kMost];
+    int leg_count = party_routes::current(legs);
+    for (int i = 0; i < leg_count && view.goal_count < minimap::kMaxGoals; ++i) {
+        bool known = false;
+        for (int k = 0; k < view.goal_count; ++k) known = known || std::hypot(view.goals[k].x - legs[i].tx, view.goals[k].z - legs[i].tz) < 5.0;
+        if (known) continue;
+        minimap::Mark& goal = view.goals[view.goal_count++];
+        goal.x = legs[i].tx, goal.z = legs[i].tz;
+        goal.r = legs[i].r, goal.g = legs[i].g, goal.b = legs[i].b;
+    }
     renderer->draw(rect.right - rect.left, rect.bottom - rect.top, view);
+}
+
+void draw_beer(void* hdc, Slot* slot, bool ours)
+{
+    static double shown = 0;
+    static double seconds = 0;
+    static ULONGLONG last_ms = 0;
+    if (!ours) beer::clear();
+    ULONGLONG now = GetTickCount64();
+    double dt = last_ms ? std::min(static_cast<double>(now - last_ms) / 1000.0, 0.25) : 0.0;
+    last_ms = now;
+    double want = beer::strength();
+    shown = ours ? shown + (want - shown) * (1.0 - std::exp(-dt / 1.5)) : 0.0;
+    beer::g_level.store(shown < 0.004 ? 0.0 : shown, std::memory_order_relaxed);
+    beer::g_level_ms.store(now, std::memory_order_relaxed);
+    if (shown < 0.004 || slot->renderer->failed()) return;
+    seconds += dt;
+    Player p;
+    {
+        Lock lock(g_lock);
+        p = g_player;
+    }
+    if (!p.valid || p.map_open || now - p.seen_ms > 500) return;
+    HWND window = WindowFromDC(static_cast<HDC>(hdc));
+    RECT rect{};
+    if (!window || IsIconic(window) || !GetClientRect(window, &rect)) return;
+    slot->renderer->sway(rect.right - rect.left, rect.bottom - rect.top, shown, seconds);
+}
+
+void on_present(void* hdc, void*)
+{
+    bool map_done = g_map_done.exchange(false, std::memory_order_relaxed);
+    if (!hdc) return;
+    Slot* slot = drawing_slot();
+    if (!slot) return;
+    bool ours = g_items.load(std::memory_order_relaxed) && on_roadworks();
+    slot->painter->frame(ours, g_beer_item.load(std::memory_order_relaxed));
+    draw_screen(hdc, slot, map_done);
+    draw_beer(hdc, slot, ours);
 }
 
 namespace hidden_parts {
@@ -2172,7 +3611,43 @@ extern "C" __declspec(dllexport) void* rwc_dropdown_functions(int again)
 
 extern "C" __declspec(dllexport) void rwc_routes(int on) { routes::g_paused.store(on == 0); }
 
+extern "C" __declspec(dllexport) void rwc_tipsy(void* mix, void* send, void* push, double level, int slip)
+{
+    if (mix) tipsy::g_mix = reinterpret_cast<tipsy::MixFn>(mix);
+    if (send) tipsy::g_send = reinterpret_cast<tipsy::SendFn>(send);
+    if (push) tipsy::g_push = reinterpret_cast<tipsy::PushFn>(push);
+    beer::g_level.store(level);
+    beer::g_level_ms.store(GetTickCount64() + (level > 0 ? 600000 : 0));
+    tipsy::g_hands.set(static_cast<drunk::Slip>(slip));
+}
+
+extern "C" __declspec(dllexport) const void* rwc_type(const char* name) { return game_rtti::vtable(name); }
+
+extern "C" __declspec(dllexport) int rwc_sips(int set)
+{
+    Lock lock(beer::g_beer_lock);
+    if (set >= 0) beer::g_sips = set, beer::g_at_ms = GetTickCount64(), beer::g_sip_ms = 0;
+    return static_cast<int>(beer::g_sips * 1000.0 + 0.5);
+}
+
 extern "C" __declspec(dllexport) void rwc_on_roadworks(int on) { g_core_forced.store(on); }
+
+extern "C" __declspec(dllexport) int rwc_knife(void* blood, int what)
+{
+    if (blood) knife::g_blood = reinterpret_cast<knife::BloodFn>(blood);
+    if (what == 1) return knife::g_left.load();
+    if (what == 2) return knife::g_right.load();
+    if (what == 4) return static_cast<int>(knife::g_scene);
+    if (what == 5) return knife::g_sounds.load();
+    if (what == 6) return knife::g_last.load();
+    return static_cast<int>(knife::g_holder);
+}
+
+extern "C" __declspec(dllexport) void rwc_knife_types(const void** simulation, const void** scene)
+{
+    *simulation = game_rtti::vtable(knife::kSimulationType);
+    *scene = game_rtti::vtable(knife::kSceneType);
+}
 #endif
 
 extern "C" __declspec(dllexport) int swml_mod_init(const swml_api* api, swml_mod* mod)
@@ -2212,6 +3687,7 @@ extern "C" __declspec(dllexport) int swml_mod_init(const swml_api* api, swml_mod
     g_settings = read_settings();
     g_hide_clock.store(g_settings.hide_clock);
     g_items.store(g_settings.items);
+    knife::g_volume.store(static_cast<int>(g_settings.knife_volume));
     g_server_temperature.store(g_settings.server_temperature);
 
     bool have_map = false, have_season = false;
@@ -2234,7 +3710,11 @@ extern "C" __declspec(dllexport) int swml_mod_init(const swml_api* api, swml_mod
     if (have_map) waypoints::setup();
     if (have_map) hello::setup();
     if (have_map) players::setup();
+    if (have_map) party_routes::setup();
     if (have_map) item_names::setup();
+    if (have_map && code) knife::setup(begin, end);
+    if (have_map && code) tipsy::setup(begin, end);
+    if (have_map && code) hold::setup(begin, end);
 
     HANDLE thread = CreateThread(nullptr, 0, &file_thread, nullptr, 0, nullptr);
     if (thread) CloseHandle(thread);

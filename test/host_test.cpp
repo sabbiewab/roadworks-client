@@ -1,7 +1,10 @@
+#include "../src/drunk.h"
 #include "gl_window.h"
 #include "swml_v4.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -21,6 +24,303 @@ static std::vector<Hooked> g_hooks;
 static swml_callback g_season = nullptr;
 static swml_callback g_waypoints = nullptr;
 static swml_callback g_players = nullptr;
+static swml_callback g_stab = nullptr;
+static swml_callback g_drink = nullptr;
+
+static const size_t kMapPlace = 0x2B28, kInputPlace = 0xCE338;
+struct State {
+    std::vector<uint8_t> game;
+    explicit State(size_t size) : game(kMapPlace + size, 0) {}
+    uint8_t* data() { return game.data() + kMapPlace; }
+    uint8_t& operator[](size_t i) { return game[kMapPlace + i]; }
+};
+
+static uintptr_t (*g_push_detour)(void*, void*) = nullptr;
+static const void *g_keys_type = nullptr, *g_stick_type = nullptr;
+struct Sent {
+    int keys = 0, stick = 0;
+    uint64_t held = 0;
+    float x = 0, y = 0;
+};
+static Sent g_sent;
+
+static void mix_stub(void*, void* out, const void*, uint32_t frames)
+{
+    static double at = 0;
+    for (uint32_t i = 0; i < frames; ++i, at += 1.0) static_cast<float*>(out)[i * 2] = static_cast<float*>(out)[i * 2 + 1] = static_cast<float>(0.5 * std::sin(at * 2.0 * 3.14159265 * 5000.0 / 44100.0));
+}
+
+static uintptr_t push_stub(void*, void* event)
+{
+    const uint8_t* e = static_cast<const uint8_t*>(event);
+    const void* type = nullptr;
+    memcpy(&type, e, sizeof(type));
+    if (type == g_keys_type) ++g_sent.keys, memcpy(&g_sent.held, e + 0x10, 8);
+    if (type == g_stick_type) ++g_sent.stick, memcpy(&g_sent.x, e + 0x10, 4), memcpy(&g_sent.y, e + 0x14, 4);
+    return 7;
+}
+
+static uintptr_t send_stub(void* self, void*, void* queue)
+{
+    uint8_t* game = nullptr;
+    memcpy(&game, static_cast<uint8_t*>(self) + kInputPlace, sizeof(game));
+    alignas(8) uint8_t event[0x60] = {};
+    if (game[0x1A61]) {
+        memcpy(event, &g_keys_type, 8);
+        memcpy(event + 0x10, game + 0x1A20, 16);
+        g_push_detour(queue, event);
+        game[0x1A61] = 0;
+    }
+    if (game[0x1A63]) {
+        memcpy(event, &g_stick_type, 8);
+        memcpy(event + 0x10, game + 0x1A50, 16);
+        g_push_detour(queue, event);
+        game[0x1A63] = 0;
+    }
+    return 5;
+}
+
+static double loud(const std::vector<float>& s, size_t from, size_t to)
+{
+    double sum = 0;
+    for (size_t i = from; i < to; ++i) sum += static_cast<double>(s[i]) * s[i];
+    return std::sqrt(sum / static_cast<double>(to - from));
+}
+
+static std::vector<float> through(drunk::Sound& sound, double hz, double level, double seconds)
+{
+    std::vector<float> s(static_cast<size_t>(44100 * seconds) * 2);
+    for (size_t i = 0; i < s.size() / 2; ++i) s[i * 2] = s[i * 2 + 1] = static_cast<float>(0.5 * std::sin(static_cast<double>(i) * 2.0 * 3.14159265358979 * hz / 44100.0));
+    for (size_t i = 0; i < s.size() / 2; i += 441) sound.process(&s[i * 2], static_cast<uint32_t>(std::min<size_t>(441, s.size() / 2 - i)), 2, 44100, level);
+    return s;
+}
+
+static const float kRow14[] = {0.0f, 0.12f, 0.05f, 0.3f, 0.0f, -0.2f, 0.0f};
+static const float kRow38[] = {1.0f, 0.0f, 0.0f, 0.3f, -0.2f, -0.5f, 0.0f};
+static int g_can = 14, g_row = 14;
+struct MeshPath {
+    const char* data;
+    uint32_t len, cap;
+};
+static bool g_has_open = true;
+static int g_loads = 0;
+static uint8_t g_mesh_data[3][0x58];
+static void* g_mesh_refs[3][2];
+static void* g_shelf[0x300];
+static uintptr_t load_stub(void*, void*, const MeshPath* path, void** out)
+{
+    ++g_loads;
+    int which = strcmp(path->data, "meshes/roadworks_beer_open.mesh") == 0 ? 1 : strcmp(path->data, "meshes/equipment_handitem_smg_ammo.mesh") == 0 ? 2 : 0;
+    bool there = which != 1 || g_has_open;
+    memset(g_mesh_data[which], 0, sizeof(g_mesh_data[which]));
+    g_mesh_data[which][0] = there;
+    g_mesh_data[which][0x10] = there;
+    static const double kFlare[3] = {0.065, 0.18, 0.12}, kSmg[3] = {0.078, 0.242, 0.031}, kCan14[3] = {0.066, 0.066, 0.157}, kCan38[3] = {0.097, 0.165, 0.076};
+    const double* wide = which == 2 ? (g_can == 38 ? kCan38 : kSmg) : (g_can == 14 ? kCan14 : kFlare);
+    double box[6];
+    for (int i = 0; i < 3; ++i) box[i] = -0.01 * (i + 1), box[i + 3] = box[i] + wide[i];
+    memcpy(g_mesh_data[which] + 0x18, box, sizeof(box));
+    g_mesh_refs[which][0] = g_mesh_data[which];
+    *out = g_mesh_refs[which];
+    return strlen(path->data) == path->len && path->cap > path->len ? 5 : 0;
+}
+static void** held_stub(void* shelf, const uint8_t* item)
+{
+    int id;
+    memcpy(&id, item, 4);
+    return static_cast<void**>(shelf) + 0xDC + id;
+}
+static int g_posed = 0;
+static uintptr_t (*g_solver)(void*, void*) = nullptr;
+static uintptr_t solve_stub(void*, void*) { return 3; }
+static double g_head_up = 0;
+static void head_of(const void* who, float* head)
+{
+    const uint8_t* body = static_cast<const uint8_t*>(who);
+    float aim[9];
+    double chest[12], c = std::cos(g_head_up), s = std::sin(g_head_up);
+    memcpy(aim, body + 0x4520, sizeof(aim));
+    memcpy(chest, body + 0x4728, sizeof(chest));
+    for (int k = 0; k < 3; ++k) {
+        double way[3] = {};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) way[i] += aim[i * 3 + j] * chest[k * 4 + j];
+        head[k] = static_cast<float>(-way[0]);
+        head[3 + k] = static_cast<float>(c * way[1] - s * way[2]);
+        head[6 + k] = static_cast<float>(-(s * way[1] + c * way[2]));
+    }
+}
+static uintptr_t (*g_spine)(void*, float*, float*, float*, uint8_t) = nullptr;
+static uintptr_t spine_stub(void* who, float* stomach, float* chest, float* head, uint8_t)
+{
+    for (float* m : {stomach, chest})
+        for (int i = 0; i < 9; ++i) m[i] = i % 4 == 0 ? 1.0f : 0.0f;
+    head_of(who, head);
+    return 11;
+}
+static int g_drawn_id = -1, g_drawn_left = -1;
+static uintptr_t figure_stub(uint64_t, uint64_t who, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t last)
+{
+    float turns[3][9];
+    if (g_spine) g_spine(reinterpret_cast<void*>(who), turns[0], turns[1], turns[2], 0);
+    const uint8_t* bag = nullptr;
+    int picked = 0;
+    memcpy(&bag, reinterpret_cast<uint8_t*>(who) + 0x258, sizeof(bag));
+    memcpy(&picked, bag + 0x240, 4);
+    memcpy(&g_drawn_id, bag + 0x24C + 0x1C * picked, 4);
+    memcpy(&g_drawn_left, bag + 0x24C + 0x1C * picked + 8, 4);
+    return static_cast<uintptr_t>(last);
+}
+static uintptr_t pose_stub(void* who)
+{
+    ++g_posed;
+    uint8_t* body = static_cast<uint8_t*>(who);
+    double pole[3] = {0.25, -0.43, 0.24};
+    memcpy(body + 0x47C0, pole, sizeof(pole));
+    if (g_solver) g_solver(body + 0x45A8, nullptr);
+    float turns[3][9];
+    if (g_spine) g_spine(who, turns[0], turns[1], turns[2], 0);
+    return 9;
+}
+
+static uint8_t* row_of_beer() { return reinterpret_cast<uint8_t*>(g_game + 0xDC9F10 + g_row * 200); }
+
+static void fill_row()
+{
+    DWORD old = 0;
+    VirtualProtect(row_of_beer(), 200, PAGE_WRITECOPY, &old);
+    memset(row_of_beer(), 0, 200);
+    memcpy(row_of_beer() + 0x54, kRow14, sizeof(kRow14));
+    float left = -0.23f;
+    uint32_t flags = 6;
+    memcpy(row_of_beer() + 0x94, &left, 4);
+    memcpy(row_of_beer() + 0xC4, &flags, 4);
+    g_row = 38;
+    VirtualProtect(row_of_beer(), 200, PAGE_WRITECOPY, &old);
+    memset(row_of_beer(), 0, 200);
+    memcpy(row_of_beer() + 0x54, kRow38, sizeof(kRow38));
+    int most = 40;
+    memcpy(row_of_beer() + 0x40, &most, 4);
+    flags = 2;
+    memcpy(row_of_beer() + 0xC4, &flags, 4);
+    g_row = 14;
+}
+
+static void rim_place(const float* hand, const float* row_turn, const float* kick, double side, double* out)
+{
+    double a = row_turn[0] + kick[0], b = row_turn[1] + kick[1], c = row_turn[2] + kick[2];
+    double v[3] = {-0.034, side, -0.101};
+    auto spin = [&](int i, int j, double by) {
+        double p = v[i], q = v[j];
+        v[i] = p * std::cos(by) - q * std::sin(by);
+        v[j] = p * std::sin(by) + q * std::cos(by);
+    };
+    spin(1, 2, a);
+    spin(2, 0, b);
+    spin(0, 1, c);
+    out[0] = hand[0] + v[1];
+    out[1] = hand[1] - v[2];
+    out[2] = hand[2] - v[0];
+}
+
+static bool effects()
+{
+    drunk::Sound plain, low, high, fade;
+    std::vector<float> untouched = through(plain, 440, 0, 0.2);
+    double off = 0;
+    for (size_t i = 0; i < untouched.size() / 2; ++i) off = std::max(off, std::fabs(untouched[i * 2] - 0.5 * std::sin(static_cast<double>(i) * 2.0 * 3.14159265358979 * 440 / 44100.0)));
+    std::vector<float> bass = through(low, 120, 1, 4), treble = through(high, 6000, 1, 4);
+    size_t late = 44100 * 2 * 2;
+    double kept = loud(bass, late, bass.size()) / 0.3536, lost = loud(treble, late, treble.size()) / 0.3536;
+    through(fade, 440, 0, 0.1);
+    std::vector<float> in = through(fade, 200, 1, 2), out = through(fade, 200, 0, 4);
+    double jump = 0, peak = 0;
+    for (const std::vector<float>* s : {&in, &out})
+        for (size_t i = 2; i < s->size(); ++i) jump = std::max(jump, static_cast<double>(std::fabs((*s)[i] - (*s)[i - 2]))), peak = std::max(peak, static_cast<double>(std::fabs((*s)[i])));
+    bool sound = off < 1e-6 && kept > 0.3 && kept < 1.7 && lost < 0.12 && jump < 0.045 && peak < 1.0;
+    printf("drunk sound: nothing changes when sober (%.7f): at full strength a low tone keeps %.0f%%, a high one %.0f%%, no jump going in or out (%.3f), peak %.2f: %s\n", off, kept * 100, lost * 100, jump, peak, sound ? "yes" : "NO");
+
+    drunk::Sound echo, none;
+    std::vector<float> burst(44100 * 2 * 3, 0.0f), dry;
+    for (size_t i = 0; i < 44100 * 2; ++i) burst[i] = 0.0f;
+    for (size_t i = 0; i < 2205; ++i) burst[(44100 + i) * 2] = burst[(44100 + i) * 2 + 1] = static_cast<float>(0.5 * std::sin(static_cast<double>(i) * 2.0 * 3.14159265358979 * 400 / 44100.0));
+    dry = burst;
+    echo.process(burst.data(), 44100 * 3, 2, 44100, 1.0);
+    none.process(dry.data(), 44100 * 3, 2, 44100, 0.0);
+    auto part = [&](const std::vector<float>& s, double from) { size_t a = static_cast<size_t>((1.0 + from) * 44100) * 2; return loud(s, a, a + 8820); };
+    double said = part(burst, 0.0), once = part(burst, 0.33), twice = part(burst, 0.66), between = part(burst, 0.18), plain_after = part(dry, 0.33);
+    bool echoes = once > said * 0.5 && twice > said * 0.25 && twice < once && between < once * 0.3 && plain_after < 1e-6;
+    printf("drunk echo: a short tone comes back after a third of a second at %.0f%% and again at %.0f%%, quiet between them (%.0f%%), no echo when sober: %s\n", once / said * 100, twice / said * 100, between / said * 100, echoes ? "yes" : "NO");
+
+    drunk::Drift drift;
+    double way = 0, farthest = 0, nod = 0, tall = 0, quick = 0, before = 0;
+    int turned_back = 0;
+    for (int i = 0; i < 60 * 120; ++i) {
+        drunk::Turn by = drift.step(1.0 / 60.0);
+        way += by.yaw, nod += by.pitch;
+        quick = std::max(quick, std::fabs(by.yaw - before));
+        before = by.yaw;
+        farthest = std::max(farthest, std::fabs(way));
+        tall = std::max(tall, std::fabs(nod));
+        if (i % 600 == 599) turned_back += std::fabs(way) < 0.05;
+    }
+    bool drifts = farthest > 1.5 && tall < 0.12 && quick < 0.001 && turned_back <= 1;
+    printf("drunk drift: in two minutes the view goes up to %.1f rad off and is not led back (%d of 12 looks near the start), up and down at most %.2f, no jerk (%.4f): %s\n", farthest, turned_back, tall, quick, drifts ? "yes" : "NO");
+
+    drunk::Hands hands, sober, seated;
+    int slips = 0, left = 0, right = 0, loose = 0, back = 0, seat_back = 0, seat_slip = 0, ticks = 0, in_slip = 0, sober_slips = 0;
+    for (uint64_t now = 1000; now < 121000; now += 16, ++ticks) {
+        if (hands.step(1.0, now, true) && hands.slip() != drunk::kNone) {
+            ++slips;
+            (hands.slip() == drunk::kLeft ? left : hands.slip() == drunk::kRight ? right : hands.slip() == drunk::kLoose ? loose : back)++;
+        }
+        in_slip += hands.slip() != drunk::kNone;
+        sober.step(0.0, now, true);
+        seated.step(1.0, now, false);
+        seat_slip += seated.slip() != drunk::kNone;
+        seat_back += seated.slip() == drunk::kBack || (seated.keys(0) != 0);
+        sober_slips += sober.slip() != drunk::kNone;
+    }
+    hands.set(drunk::kLeft);
+    bool keys = hands.keys(4) == 5 && hands.keys(6) == 5 && hands.keys(0) == 1 && hands.keys(0x80) == 0x81;
+    hands.set(drunk::kBack);
+    keys = keys && hands.keys(4) == 8 && hands.keys(0) == 8;
+    hands.set(drunk::kRight);
+    keys = keys && hands.keys(5) == 6;
+    hands.set(drunk::kLoose);
+    keys = keys && hands.keys(0x84) == 0x80;
+    hands.set(drunk::kNone);
+    keys = keys && hands.keys(5) == 5;
+    bool fair = slips > 50 && slips < 200 && left > 10 && right > 10 && loose > 3 && back > 3 && sober_slips == 0 && in_slip * 100 / ticks > 50 && in_slip * 100 / ticks < 80 && seat_back == 0 && seat_slip < in_slip;
+    printf("drunk hands: in two minutes at full strength %d slips (%d left, %d right, %d let go, %d back), %d%% of the time, in a seat %d%% and never by itself, sober none; other keys are left alone: %s\n", slips, left, right, loose, back, in_slip * 100 / ticks, seat_slip * 100 / ticks, keys && fair ? "yes" : "NO");
+    return sound && echoes && drifts && keys && fair;
+}
+static swml_callback g_party = nullptr;
+static int g_events_calls = 0;
+static uintptr_t events_stub(void*, void*, void*, void*, void*, void*)
+{
+    ++g_events_calls;
+    return 7;
+}
+struct Sprayed {
+    int calls = 0;
+    void* holder = nullptr;
+    void* options = nullptr;
+    float damage = 0, scale = 0;
+    int skip = -1, wet = -1;
+    double place[3] = {};
+    float way[3] = {};
+};
+static Sprayed g_sprayed;
+static void blood_stub(void* holder, void* options, float damage, float scale, uint8_t skip, const double* place, const float* way, uint8_t wet)
+{
+    ++g_sprayed.calls;
+    g_sprayed.holder = holder, g_sprayed.options = options;
+    g_sprayed.damage = damage, g_sprayed.scale = scale;
+    g_sprayed.skip = skip, g_sprayed.wet = wet;
+    memcpy(g_sprayed.place, place, sizeof(g_sprayed.place));
+    memcpy(g_sprayed.way, way, sizeof(g_sprayed.way));
+}
 static std::string g_topic;
 static swml_ui_callback g_ui = nullptr;
 static std::string g_ui_class, g_found_class;
@@ -192,6 +492,21 @@ static swml_result v2_subscribe(swml_mod*, const char* topic, swml_callback cb, 
         *handle = 5;
         return SWML_OK;
     }
+    if (!strcmp(topic, "roadworks_core.party_routes")) {
+        g_party = cb;
+        *handle = 9;
+        return SWML_OK;
+    }
+    if (!strcmp(topic, "roadworks_core.drink")) {
+        g_drink = cb;
+        *handle = 10;
+        return SWML_OK;
+    }
+    if (!strcmp(topic, "roadworks_core.stab")) {
+        g_stab = cb;
+        *handle = 8;
+        return SWML_OK;
+    }
     g_topic = topic;
     g_season = cb;
     *handle = 1;
@@ -219,6 +534,20 @@ static swml_result ui_watch(swml_mod*, const char* native_class, swml_ui_callbac
     return SWML_OK;
 }
 static uint64_t v4_caps() { return SWML_V4_CAP_UI_SETTINGS_PAGES; }
+static swml_result asset_read_stub(swml_mod*, const char* relative, void* out, uint32_t capacity, uint32_t* needed)
+{
+    *needed = 0;
+    std::wstring path = g_mod_dir + L"\\assets\\" + std::wstring(relative, relative + strlen(relative));
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return SWML_NOT_FOUND;
+    DWORD size = GetFileSize(file, nullptr), got = 0;
+    *needed = size;
+    swml_result result = SWML_BUFFER_SMALL;
+    if (capacity >= size) result = ReadFile(file, out, size, &got, nullptr) && got == size ? SWML_OK : SWML_IO_ERROR;
+    CloseHandle(file);
+    return result;
+}
+
 static swml_result page_active(swml_mod*, swml_ui_handle page, int* active)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -317,6 +646,8 @@ struct HeldItem {
     int32_t id;
     int32_t state;
     int32_t kind;
+    uint8_t used = 0;
+    uint8_t rest[15] = {};
 };
 static char g_icon_text[32];
 static std::string g_slot_icon;
@@ -335,6 +666,9 @@ static void* slot_stub(void*, void*, uint32_t slot, const HeldItem* item)
     g_slot_icon = g_icon_detour ? g_icon_detour(&name, static_cast<uint32_t>(item->id), slot)->data : "";
     return nullptr;
 }
+
+static int g_map_draws = 0;
+static void map_draw_stub(void*, void*, void*, void*, uintptr_t, void*) { ++g_map_draws; }
 
 static int g_parts_added = 0;
 static void* part_stub(void*, void*, uint8_t*)
@@ -356,8 +690,25 @@ static int api_hook(swml_mod*, void* target, void* detour, void** original, cons
     else if (name == "settings page fade") *original = reinterpret_cast<void*>(&page_fade_stub);
     else if (name == "game update") *original = reinterpret_cast<void*>(&game_update_stub);
     else if (name == "item icon") *original = reinterpret_cast<void*>(&icon_stub);
+    else if (name == "sound mix") *original = reinterpret_cast<void*>(&mix_stub);
+    else if (name == "player input") *original = reinterpret_cast<void*>(&send_stub);
+    else if (name == "player input event") *original = reinterpret_cast<void*>(&push_stub);
     else if (name == "inventory slot") *original = reinterpret_cast<void*>(&slot_stub);
     else if (name == "inventory part") *original = reinterpret_cast<void*>(&part_stub);
+    else if (name == "map drawing") *original = reinterpret_cast<void*>(&map_draw_stub);
+    else if (name == "arm pose") *original = reinterpret_cast<void*>(&pose_stub);
+    else if (name == "model loader") *original = reinterpret_cast<void*>(&load_stub);
+    else if (name == "head turn") {
+        *original = reinterpret_cast<void*>(&spine_stub);
+        g_spine = reinterpret_cast<uintptr_t (*)(void*, float*, float*, float*, uint8_t)>(detour);
+    }
+    else if (name == "character drawing") *original = reinterpret_cast<void*>(&figure_stub);
+    else if (name == "held model") *original = reinterpret_cast<void*>(&held_stub);
+    else if (name == "arm solver") {
+        *original = reinterpret_cast<void*>(&solve_stub);
+        g_solver = reinterpret_cast<uintptr_t (*)(void*, void*)>(detour);
+    }
+    else if (name == "server events") *original = reinterpret_cast<void*>(&events_stub);
     else return 0;
     return 1;
 }
@@ -415,6 +766,7 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
     g_game = reinterpret_cast<uintptr_t>(game) & ~static_cast<uintptr_t>(3);
+    fill_row();
 
     HMODULE dll = LoadLibraryW(argv[1]);
     if (!dll) {
@@ -454,6 +806,7 @@ int wmain(int argc, wchar_t** argv)
     v4.size = sizeof(v4);
     v4.capabilities = &v4_caps;
     v4.ui_settings_page_active = &page_active;
+    v4.asset_read = &asset_read_stub;
     swml_api api{};
     api.version = 4;
     api.size = SWML_API_V4_SIZE;
@@ -474,6 +827,18 @@ int wmain(int argc, wchar_t** argv)
     api.set_status = &api_set_status;
 
     int ok = init(&api, nullptr);
+    auto serve = [&](int item) {
+        g_can = item;
+        for (const Hooked& h : g_hooks) {
+            if (h.what != "model loader") continue;
+            auto load = reinterpret_cast<uintptr_t (*)(void*, void*, const MeshPath*, void**)>(h.detour);
+            for (const char* name : {"meshes/equipment_handitem_flaregun_ammo.mesh", "meshes/equipment_handitem_smg_ammo.mesh"}) {
+                MeshPath path{name, static_cast<uint32_t>(strlen(name)), static_cast<uint32_t>(strlen(name)) + 1};
+                load(nullptr, nullptr, &path, g_shelf + 0xDC + (strstr(name, "smg") ? 38 : 14));
+            }
+        }
+    };
+    serve(14);
     auto find = [&](const char* what, uintptr_t rva) -> void* {
         for (const Hooked& h : g_hooks)
             if (h.what == what && reinterpret_cast<uintptr_t>(h.target) - g_game == rva) return h.detour;
@@ -481,6 +846,7 @@ int wmain(int argc, wchar_t** argv)
         return nullptr;
     };
     void* g_detour = find("map update", 0x70A770);
+    void* draw_detour = find("map drawing", 0x70CD60);
     void* update_detour = find("weather update", 0x324F50);
     void* air_detour = find("air temperature", 0x325E30);
     void* sample_detour = find("weather sample", 0x325F90);
@@ -731,7 +1097,7 @@ int wmain(int argc, wchar_t** argv)
         if (!hides || !shows) ++failures;
     }
 
-    std::vector<uint8_t> state(0x1200, 0);
+    State state(0x1200);
     auto set_matrix = [&](double x, double y, double z, double heading_deg) {
         double h = heading_deg * 3.14159265358979 / 180.0, s = std::sin(h), c = std::cos(h);
         double m[16] = {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, x, y, z, 1};
@@ -777,7 +1143,7 @@ int wmain(int argc, wchar_t** argv)
         int first = g_hello_sends;
         say(g_waypoints, "roadworks_core.waypoints");
         bool ok_hello = first >= 1 && first <= 3 && g_hello_sends == first && strcmp(g_hello_topic, "roadworks_client.hello") == 0 && g_hello_size == 2 &&
-                        g_hello_payload[0] == 1 && g_hello_payload[1] == 1 && g_hello_peer == 4242;
+                        g_hello_payload[0] == 1 && g_hello_payload[1] == 3 && g_hello_peer == 4242;
         printf("hello: on the server's first message it is told once, on topic %s, %u bytes %u %u, that this game draws its own routes on the big map: %s\n",
                g_hello_topic, g_hello_size, g_hello_payload[0], g_hello_payload[1], ok_hello ? "yes" : "NO");
         if (!ok_hello) ++failures;
@@ -817,10 +1183,12 @@ int wmain(int argc, wchar_t** argv)
             char buffer[64];
             GameText* text;
         };
-        Case cases[4] = {{"C-4 Explosive", "Traffic Cone", 0x7A5, "", nullptr},
+        Case cases[6] = {{"C-4 Explosive", "Traffic Cone", 0x7A5, "", nullptr},
                          {"Dog Whistle", "Knife", 0x887, "", nullptr},
                          {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife", 0x888, "", nullptr},
-                         {"Uranium Ingot", "Wheat", 0x8A8, "", nullptr}};
+                         {"Uranium Ingot", "Wheat", 0x8A8, "", nullptr},
+                         {"Flaregun Ammo", "Beer", 0x74B, "", nullptr},
+                         {"[$[action_equipment_use]] Reload flaregun", "[$[action_equipment_use]] Drink", 0x766, "", nullptr}};
         bool placed = on_roadworks != nullptr;
         for (Case& c : cases) {
             c.text = reinterpret_cast<GameText*>(image + 0xDDEA10 + static_cast<size_t>(c.id) * 24);
@@ -849,9 +1217,12 @@ int wmain(int argc, wchar_t** argv)
             char buffer[64];
             GameCopy* copy;
         };
-        Listed listed[3] = {{"C4 Explosive", "Traffic Cone", 0xDCB768, "", nullptr},
+        Listed listed[6] = {{"C4 Explosive", "Traffic Cone", 0xDCB748, "", nullptr},
                             {"Dog Whistle", "Knife", 0xDCD818, "", nullptr},
-                            {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife", 0xDCD838, "", nullptr}};
+                            {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife", 0xDCD838, "", nullptr},
+                            {"[$[action_equipment_use]] Place", "[$[action_equipment_use]] Place", 0xDCB768, "", nullptr},
+                            {"Flaregun Ammo", "Beer", 0xDCAA00, "", nullptr},
+                            {"[$[action_equipment_use]] Reload flaregun", "[$[action_equipment_use]] Drink", 0xDCAA20, "", nullptr}};
         for (Listed& l : listed) {
             l.copy = reinterpret_cast<GameCopy*>(image + l.at);
             DWORD old = 0;
@@ -867,7 +1238,7 @@ int wmain(int argc, wchar_t** argv)
         std::vector<uint8_t> blank(0x1100, 0);
         auto all = [&](bool ours, int skip) {
             bool ok = true;
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 6; ++i) {
                 if (i == skip) continue;
                 const char* want = ours ? cases[i].to : cases[i].from;
                 ok = ok && strcmp(cases[i].buffer, want) == 0 && cases[i].text->size == strlen(want);
@@ -908,10 +1279,58 @@ int wmain(int argc, wchar_t** argv)
             back_again = all(false, 1) && strcmp(cases[1].buffer, "Dog") == 0;
             on_roadworks(-1);
         }
-        bool ok_names = placed && swapped && back && small_kept && back_again && list_swapped && list_back && list_kept;
-        printf("names: on a Roadworks server the game's texts read %s, %s, %s: %s; off it they are the game's own again: %s; a text with too little room is left "
+        bool smg = placed;
+        if (placed) {
+            Case own[2] = {{"SMG Ammo", "Beer", 0x7D7, "", nullptr}, {"[$[action_equipment_use]] Reload", "", 0x7DD, "", nullptr}};
+            for (Case& c : own) {
+                c.text = reinterpret_cast<GameText*>(image + 0xDDEA10 + static_cast<size_t>(c.id) * 24);
+                DWORD old = 0;
+                VirtualProtect(c.text, 24, PAGE_WRITECOPY, &old);
+                strcpy_s(c.buffer, c.from);
+                c.text->key = find_text(c.from);
+                smg = smg && c.text->key;
+                c.text->data = c.buffer;
+                c.text->size = static_cast<uint32_t>(strlen(c.from));
+                c.text->room = c.text->size + 1;
+            }
+            GameCopy* rows[2] = {reinterpret_cast<GameCopy*>(image + 0xDC9F10 + 38 * 200), reinterpret_cast<GameCopy*>(image + 0xDC9F10 + 38 * 200 + 0x20)};
+            char kept[2][64];
+            for (int i = 0; i < 2; ++i) {
+                strcpy_s(kept[i], own[i].from);
+                *rows[i] = GameCopy{kept[i], static_cast<uint32_t>(strlen(own[i].from)), 64};
+            }
+            auto reads = [&](bool ours) {
+                return strcmp(own[0].buffer, ours ? "Beer" : "SMG Ammo") == 0 && strcmp(own[1].buffer, own[1].from) == 0 && strcmp(kept[0], ours ? "Beer" : "SMG Ammo") == 0 &&
+                       strcmp(kept[1], ours ? "[$[action_equipment_use]] Drink" : own[1].from) == 0 && rows[1]->size == strlen(kept[1]);
+            };
+            auto pass = [&](int can, int on) {
+                serve(can);
+                on_roadworks(on);
+                Sleep(600);
+                hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
+            };
+            pass(14, 1);
+            smg = smg && reads(false) && strcmp(cases[4].buffer, "Beer") == 0;
+            pass(38, 1);
+            smg = smg && reads(true) && strcmp(cases[4].buffer, "Flaregun Ammo") == 0 && strcmp(cases[5].buffer, cases[5].from) == 0 && strcmp(cases[0].buffer, "Traffic Cone") == 0;
+            pass(0, 1);
+            smg = smg && reads(false) && strcmp(cases[4].buffer, "Flaregun Ammo") == 0 && strcmp(cases[0].buffer, "Traffic Cone") == 0;
+            pass(38, 1);
+            pass(38, 0);
+            smg = smg && reads(false) && strcmp(cases[4].buffer, "Flaregun Ammo") == 0;
+            static char last[4][64];
+            for (int i = 0; i < 2; ++i) {
+                strcpy_s(last[i], own[i].from), strcpy_s(last[i + 2], own[i].from);
+                own[i].text->data = last[i], rows[i]->data = last[i + 2];
+            }
+            serve(14);
+            on_roadworks(-1);
+        }
+        printf("names: where SMG ammo is the beer only that item reads Beer and Drink, other ammo keeps Reload, flaregun ammo its own name, and a server without the can changes neither: %s\n", smg ? "yes" : "NO");
+        bool ok_names = placed && swapped && back && small_kept && back_again && list_swapped && list_back && list_kept && smg;
+        printf("names: on a Roadworks server the game's texts read %s, %s, %s, %s: %s; off it they are the game's own again: %s; a text with too little room is left "
                "alone: %s\n",
-               cases[0].to, cases[1].to, cases[3].to, swapped ? "yes" : "NO", back && back_again ? "yes" : "NO", small_kept ? "yes" : "NO");
+               cases[0].to, cases[1].to, cases[3].to, cases[4].to, swapped ? "yes" : "NO", back && back_again ? "yes" : "NO", small_kept ? "yes" : "NO");
         printf("names: the game's item list reads the same on a Roadworks server: %s; off it it is the game's own again: %s; a text the mod does not know is left "
                "alone: %s\n",
                list_swapped ? "yes" : "NO", list_back ? "yes" : "NO", list_kept ? "yes" : "NO");
@@ -1228,6 +1647,7 @@ int wmain(int argc, wchar_t** argv)
             on_roadworks(0);
             g_present(window.dc, nullptr);
             on_roadworks(1);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
             for (int i = 0; i < 40; ++i) g_present(window.dc, nullptr);
             GLint bound = 0;
             glBindTexture(GL_TEXTURE_2D, decoy);
@@ -1239,6 +1659,7 @@ int wmain(int argc, wchar_t** argv)
             bool cone = alpha(items_now, 1024, 580 + 32, 148 + 19) > 200 && alpha(items_now, 1024, 580 + 32, 148 + 40) < 60 && alpha(items_now, 1024, 580 + 5, 148 + 54) < 30 &&
                         alpha(items_now, 1024, 580 + 12, 148 + 10) > 200 && alpha(items_now, 1024, 580 + 12, 148 + 54) < 30;
             bool wheat = alpha(items_now, 1024, 220 + 31, 220 + 31) > 200 && alpha(items_now, 1024, 220 + 3, 220 + 3) < 30 && alpha(items_now, 1024, 220 + 60, 220 + 60) < 30;
+            bool beer = alpha(items_now, 1024, 76 + 32, 76 + 21) > 200 && alpha(items_now, 1024, 76 + 3, 76 + 3) < 30 && alpha(items_now, 1024, 76 + 60, 76 + 60) < 30;
             bool small = alpha(items_small, 256, (292 + 32) / 4, (292 + 32) / 4) > 150 && alpha(items_small, 256, (292 + 6) / 4, (292 + 6) / 4) < 60;
             auto outside = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, std::initializer_list<int> boxes) {
                 int changed = 0;
@@ -1250,18 +1671,27 @@ int wmain(int argc, wchar_t** argv)
                     }
                 return changed;
             };
-            int strays = outside(items_before, items_now, {292, 292, 580, 148, 220, 220}) + outside(map_before, map_now, {});
-            picture(items_now, 1024, 216, 140, 648, 364, L"icons_items.bmp");
+            int strays = outside(items_before, items_now, {292, 292, 580, 148, 220, 220, 76, 76}) + outside(map_before, map_now, {});
+            picture(items_now, 1024, 72, 72, 648, 364, L"icons_items.bmp");
             int painted = same_levels(items) + same_levels(map);
+            serve(38);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            for (int i = 0; i < 3; ++i) g_present(window.dc, nullptr);
+            std::vector<uint8_t> items_smg = texels(items, 0);
+            bool moved = alpha(items_smg, 1024, 508 + 32, 220 + 21) > 200 && alpha(items_smg, 1024, 508 + 3, 220 + 3) < 30 && outside(items_before, items_smg, {292, 292, 580, 148, 220, 220, 508, 220}) == 0;
+            serve(14);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            printf("icons: where SMG ammo is the beer its icon is the can and flaregun ammo has its own again: %s\n", moved ? "yes" : "NO");
+            beer = beer && moved;
             on_roadworks(0);
             for (int i = 0; i < 3; ++i) g_present(window.dc, nullptr);
             int restored = same_levels(items) + same_levels(map);
             on_roadworks(-1);
-            ok_icons = clean == all && knife && cone && wheat && small && strays == 0 && all - painted >= 5 && restored == all && bound == static_cast<GLint>(decoy);
-            printf("icons: on a Roadworks server the game's sheets show a knife %s, a cone %s, wheat on a spare tile %s, also in the small sizes %s (%d of %d sizes "
+            ok_icons = clean == all && knife && cone && wheat && beer && small && strays == 0 && all - painted >= 5 && restored == all && bound == static_cast<GLint>(decoy);
+            printf("icons: on a Roadworks server the game's sheets show a knife %s, a cone %s, wheat on a spare tile %s, a beer %s, also in the small sizes %s (%d of %d sizes "
                    "changed), nothing else on the sheets changed (%d pixels), the game's own texture choice is kept %s, and off the server the sheets are "
                    "the game's own again (%d of %d sizes): %s\n",
-                   knife ? "yes" : "NO", cone ? "yes" : "NO", wheat ? "yes" : "NO", small ? "yes" : "NO", all - painted, all, strays,
+                   knife ? "yes" : "NO", cone ? "yes" : "NO", wheat ? "yes" : "NO", beer ? "yes" : "NO", small ? "yes" : "NO", all - painted, all, strays,
                    bound == static_cast<GLint>(decoy) ? "yes" : "NO", restored, all, ok_icons ? "yes" : "NO");
         } else printf("icons: the test could not load the game's icon sheets: NO\n");
         if (!ok_icons) ++failures;
@@ -1323,6 +1753,621 @@ int wmain(int argc, wchar_t** argv)
             }
             return p;
         };
+        {
+            auto sips = reinterpret_cast<int (*)(int)>(GetProcAddress(dll, "rwc_sips"));
+            auto heard = reinterpret_cast<int (*)(void*, int)>(GetProcAddress(dll, "rwc_knife"));
+            auto on_roadworks = reinterpret_cast<void (*)(int)>(GetProcAddress(dll, "rwc_on_roadworks"));
+            auto slot_detour = reinterpret_cast<void* (*)(void*, void*, uint32_t, const HeldItem*)>(find("inventory slot", 0x62A9D0));
+            bool ok_beer = sips && heard && on_roadworks && slot_detour;
+            if (ok_beer) {
+                auto show = [&](int left, int used) {
+                    HeldItem beer{14, 0, left};
+                    beer.used = static_cast<uint8_t>(used);
+                    slot_detour(nullptr, nullptr, 3, &beer);
+                };
+                auto about = [&](int want) { return std::abs(sips(-1) - want * 1000 + 300) < 450; };
+                auto grab = [&] {
+                    glViewport(0, 0, W, H);
+                    for (int y = 0; y < 8; ++y)
+                        for (int x = 0; x < 8; ++x) {
+                            glEnable(GL_SCISSOR_TEST);
+                            glScissor(x * W / 8, y * H / 8, W / 8 + 1, H / 8 + 1);
+                            glClearColor((x + y) % 2 ? 0.8f : 0.2f, x / 8.0f, y / 8.0f, 1.0f);
+                            glClear(GL_COLOR_BUFFER_BIT);
+                        }
+                    glDisable(GL_SCISSOR_TEST);
+                    std::vector<uint8_t> was(size_t(W) * H * 4), now(was.size());
+                    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, was.data());
+                    hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                    g_present(window.dc, nullptr);
+                    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, now.data());
+                    int changed = 0;
+                    for (int y = 0; y < H / 2; ++y)
+                        for (int x = 0; x < W / 2; ++x) {
+                            size_t i = (size_t(y) * W + x) * 4;
+                            if (std::abs(was[i] - now[i]) + std::abs(was[i + 1] - now[i + 1]) + std::abs(was[i + 2] - now[i + 2]) > 12) ++changed;
+                        }
+                    return changed * 100 / (W / 2 * (H / 2));
+                };
+                auto settle = [&] {
+                    for (int i = 0; i < 24; ++i) {
+                        Sleep(200);
+                        grab();
+                    }
+                };
+                while (glGetError() != GL_NO_ERROR) {}
+                on_roadworks(1);
+                hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                sips(0);
+                int sounds = heard(nullptr, 5);
+                show(4, 0);
+                show(4, 1);
+                show(4, 1);
+                bool opened = heard(nullptr, 5) == sounds + 1 && heard(nullptr, 6) == 1 && heard(nullptr, 1) == heard(nullptr, 2) && heard(nullptr, 1) > 300;
+                bool one = about(1);
+                show(4, 0);
+                show(4, 1);
+                show(3, 1);
+                bool still_one = about(1);
+                show(3, 0);
+                Sleep(1100);
+                show(3, 1);
+                bool two = about(2);
+                bool gulped = heard(nullptr, 5) == sounds + 2 && heard(nullptr, 6) == 2;
+                show(0, 0);
+                Sleep(1100);
+                show(0, 1);
+                bool empty = about(2);
+                show(2, 0);
+                Sleep(2100);
+                show(1, 0);
+                bool taken = about(3);
+                show(4, 0);
+                show(8, 0);
+                Sleep(250);
+                show(4, 0);
+                show(3, 0);
+                show(5, 0);
+                show(4, 0);
+                bool piled = about(3);
+                printf("beer: picking up a can on top of another counts no sip: %s\n", piled ? "yes" : "NO");
+                taken = taken && piled;
+                sips(1);
+                settle();
+                int fine = grab();
+                sips(14);
+                settle();
+                GLint program = -1, texture = -1;
+                int drunk = grab();
+                glGetIntegerv(0x8B8D, &program);
+                glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+                GLenum gl = glGetError();
+                uint8_t closed = state[0x4F8];
+                state[0x4F8] = closed ? 0 : 1;
+                int on_map = grab();
+                state[0x4F8] = closed;
+                on_roadworks(0);
+                int off = grab(), left = sips(-1);
+                sounds = heard(nullptr, 5);
+                show(3, 0);
+                Sleep(1100);
+                show(3, 1);
+                bool silent = heard(nullptr, 5) == sounds;
+                show(3, 0);
+                on_roadworks(-1);
+                hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                printf("beer: a fresh bottle plays the opening sound %s, the next sip the gulp %s, off a Roadworks server nothing %s\n", opened ? "yes" : "NO", gulped ? "yes" : "NO", silent ? "yes" : "NO");
+                bool counted = opened && gulped && silent && one && still_one && two && empty && taken;
+                ok_beer = counted && fine == 0 && drunk > 15 && on_map < drunk / 2 && off == 0 && left == 0 && gl == GL_NO_ERROR && program == 0 && texture == 0;
+                printf("beer: a press counts one sip, holding it or pressing again within a second none, an empty bottle none, a round gone without a press one: %s "
+                       "(%d%d%d%d%d); the screen after one sip changes %d%%, with three and more %d%%, on the big map %d%%, off a Roadworks server %d%% with the sips "
+                       "forgotten (%d); gl error 0x%x, program %d, texture %d: %s\n",
+                       counted ? "yes" : "NO", one, still_one, two, empty, taken, fine, drunk, on_map, off, left, gl, program, texture, ok_beer ? "yes" : "NO");
+            } else printf("beer: the test could not reach the mod's beer code: NO\n");
+            if (!ok_beer) ++failures;
+        }
+        for (int kBeer : {14, 38}) {
+            g_row = kBeer;
+            const float* own_row = kBeer == 14 ? kRow14 : kRow38;
+            const uint8_t own_flags = kBeer == 14 ? 6 : 2;
+            serve(kBeer);
+            printf("beer in the hand, item %d\n", kBeer);
+            auto arm = reinterpret_cast<uintptr_t (*)(void*)>(find("arm pose", 0x53E620));
+            auto sips = reinterpret_cast<int (*)(int)>(GetProcAddress(dll, "rwc_sips"));
+            auto on_roadworks = reinterpret_cast<void (*)(int)>(GetProcAddress(dll, "rwc_on_roadworks"));
+            auto slot_detour = reinterpret_cast<void* (*)(void*, void*, uint32_t, const HeldItem*)>(find("inventory slot", 0x62A9D0));
+            bool ok_hold = arm && sips && on_roadworks && slot_detour && g_drink;
+            if (ok_hold) {
+                struct Person {
+                    std::vector<uint8_t> body = std::vector<uint8_t>(0x5000, 0), bag = std::vector<uint8_t>(0x400, 0);
+                    Person(bool own, int item, double x, double y, double z)
+                    {
+                        uint8_t* b = bag.data();
+                        memcpy(&body[0x258], &b, sizeof(b));
+                        body[0x2438] = own;
+                        double at[3] = {x, y, z};
+                        memcpy(&body[0x47A8], at, sizeof(at));
+                        int picked = 3;
+                        memcpy(&bag[0x240], &picked, 4);
+                        hold(item);
+                        look(0);
+                        stand(false, 0.7);
+                    }
+                    void hold(int item, int left = 3)
+                    {
+                        memcpy(&bag[0x24C + 0x1C * 3], &item, 4);
+                        memcpy(&bag[0x24C + 0x1C * 3 + 8], &left, 4);
+                    }
+                    void pick(int slot) { memcpy(&bag[0x240], &slot, 4); }
+                    int held() const
+                    {
+                        int id;
+                        memcpy(&id, &bag[0x24C + 0x1C * 3], 4);
+                        return id;
+                    }
+                    float raised() const
+                    {
+                        float v;
+                        memcpy(&v, &body[0x4568 + 0x14], 4);
+                        return v;
+                    }
+                    void look(double pitch)
+                    {
+                        float m[9] = {1, 0, 0, 0, static_cast<float>(std::cos(pitch)), static_cast<float>(-std::sin(pitch)), 0, static_cast<float>(std::sin(pitch)), static_cast<float>(std::cos(pitch))};
+                        memcpy(&body[0x4520], m, sizeof(m));
+                    }
+                    void stand(bool woman, double turned)
+                    {
+                        float arm[3] = {woman ? -0.132f : -0.156f, woman ? 0.018f : 0.010f, woman ? 0.045f : 0.035f};
+                        double c = std::cos(turned), s = std::sin(turned), chest[12] = {-c, 0, s, 0, 0, 1, 0, 0, -s, 0, -c, 0};
+                        memcpy(&body[0x45A8 + 48], arm, sizeof(arm));
+                        memcpy(&body[0x4728], chest, sizeof(chest));
+                    }
+                    void head(bool woman, double pitch, double turned, double* out) const
+                    {
+                        double right = woman ? 0.132 : 0.156, up = woman ? 0.152 : 0.177, ahead = woman ? 0.027 : 0.017;
+                        double x = -right * std::cos(turned) + ahead * std::sin(turned), z = right * std::sin(turned) + ahead * std::cos(turned);
+                        out[0] = x;
+                        out[1] = up * std::cos(pitch) - z * std::sin(pitch);
+                        out[2] = up * std::sin(pitch) + z * std::cos(pitch);
+                    }
+                    void game_step()
+                    {
+                        float k[3], r[3];
+                        memcpy(k, &body[0x44D0], 12);
+                        for (float& f : k) f *= 0.9f;
+                        memcpy(&body[0x44D0], k, 12);
+                        memcpy(r, row_of_beer() + 0x58, 12);
+                        memcpy(&body[0x4514], r, 12);
+                    }
+                    bool elbow_low(double turned) const
+                    {
+                        double pole[3], c = std::cos(turned), s = std::sin(turned);
+                        memcpy(pole, &body[0x47C0], sizeof(pole));
+                        double right = pole[0] - (0.156 * c - 0.035 * s), up = pole[1] - 0.010, ahead = pole[2] - (-0.156 * s - 0.035 * c);
+                        return right > 0.15 && right < 0.5 && up < -0.2 && up > -0.6 && ahead > 0.0 && ahead < 0.45;
+                    }
+                    bool elbow_kept() const
+                    {
+                        double pole[3];
+                        memcpy(pole, &body[0x47C0], sizeof(pole));
+                        return pole[0] == 0.25 && pole[1] == -0.43 && pole[2] == 0.24;
+                    }
+                    double turned_by() const
+                    {
+                        double most = 0;
+                        for (int i = 0; i < 3; ++i) most = std::max(most, static_cast<double>(std::fabs(kick()[i])));
+                        return most;
+                    }
+                    const float* hand() const { return reinterpret_cast<const float*>(&body[0x4514]); }
+                    const float* kick() const { return reinterpret_cast<const float*>(&body[0x44D0]); }
+                };
+                auto turn = [] { return reinterpret_cast<const float*>(row_of_beer() + 0x64); };
+                auto number = [](size_t at) { float f; memcpy(&f, row_of_beer() + at, 4); return f; };
+                auto pass = [&] { hook(state.data(), nullptr, nullptr, nullptr, nullptr); };
+                on_roadworks(0);
+                pass();
+                bool left_alone = memcmp(row_of_beer() + 0x54, own_row, sizeof(kRow14)) == 0 && row_of_beer()[0xC4] == own_flags;
+                on_roadworks(1);
+                pass();
+                auto most_smg = [] { int n; memcpy(&n, reinterpret_cast<uint8_t*>(g_game + 0xDC9F10 + 38 * 200) + 0x40, 4); return n; };
+                bool counts = most_smg() == (kBeer == 38 ? 4 : 40);
+                bool one_hand = number(0x54) == 1.0f && number(0x58) == 0.0f && number(0x94) == 0.0f && row_of_beer()[0xC4] == 2 && std::fabs(number(0x68) + (kBeer == 14 ? 0.3f : 0.5f)) < 1e-6;
+
+                Person me(true, kBeer, px, 71.5, pz), friend_near(false, kBeer, px + 3, 71.5, pz), friend_far(false, kBeer, px + 4.3, 71.5, pz), gunman(false, 13, px + 3.1, 71.5, pz);
+                Person* all[] = {&me, &friend_near, &friend_far, &gunman};
+                auto run = [&](int ms, double* most, double* slowest) {
+                    ULONGLONG until = GetTickCount64() + ms;
+                    double was = me.turned_by();
+                    do {
+                        for (int i = 0; i < 4; ++i) {
+                            all[i]->game_step();
+                            arm(all[i]->body.data());
+                            if (most) most[i] = std::max(most[i], all[i]->turned_by());
+                        }
+                        if (slowest) *slowest = std::max(*slowest, std::fabs(me.turned_by() - was));
+                        was = me.turned_by();
+                        Sleep(15);
+                    } while (GetTickCount64() < until);
+                };
+                auto press = [&](int left, int used) {
+                    HeldItem beer{kBeer, 0, left};
+                    beer.used = static_cast<uint8_t>(used);
+                    slot_detour(nullptr, nullptr, 3, &beer);
+                };
+                auto load = reinterpret_cast<uintptr_t (*)(void*, void*, const MeshPath*, void**)>(find("model loader", 0x270C50));
+                auto held = reinterpret_cast<void** (*)(void*, const uint8_t*)>(find("held model", 0x7200F0));
+                bool pops = load && held;
+                if (pops) {
+                    const char* shut = kBeer == 14 ? "meshes/equipment_handitem_flaregun_ammo.mesh" : "meshes/equipment_handitem_smg_ammo.mesh";
+                    const char other[] = "meshes/equipment_handitem_flare.mesh";
+                    void** place = g_shelf + 0xDC + kBeer;
+                    auto shown = [&](int id, int left) {
+                        HeldItem item{id, 0, left};
+                        void** mesh = held(g_shelf, reinterpret_cast<const uint8_t*>(&item));
+                        return mesh == g_shelf + 0xDC + id ? 0 : *mesh == g_mesh_refs[1] ? 1 : -1;
+                    };
+                    auto load_can = [&] {
+                        MeshPath path{shut, static_cast<uint32_t>(strlen(shut)), static_cast<uint32_t>(strlen(shut)) + 1};
+                        return load(nullptr, nullptr, &path, place) == 5 && *place == g_mesh_refs[kBeer == 14 ? 0 : 2];
+                    };
+                    MeshPath flare{other, sizeof(other) - 1, sizeof(other)};
+                    void* unused = nullptr;
+                    g_loads = 0;
+                    pops = load(nullptr, nullptr, &flare, &unused) == 5 && g_loads == 1 && load_can() && g_loads == 3;
+                    pops = pops && shown(kBeer, 4) == 0 && shown(kBeer, 3) == 1 && shown(kBeer, 1) == 1 && shown(kBeer, 0) == 1 && shown(13, 3) == 0 && shown(kBeer == 14 ? 38 : 14, 3) == 0;
+                    g_has_open = false;
+                    pops = pops && load_can() && shown(kBeer, 2) == 0;
+                    g_has_open = true;
+                    pops = pops && load_can() && shown(kBeer, 2) == 1;
+                    on_roadworks(0);
+                    pass();
+                    pops = pops && shown(kBeer, 2) == 0;
+                    on_roadworks(1);
+                    pass();
+                }
+                printf("beer in the hand: a full can is shut and one somebody drank from is open, other items and other servers are left alone, a server without the open can keeps it shut: %s\n", pops ? "yes" : "NO");
+                press(0, 0);
+                sips(0);
+                double still[4] = {}, mine[4] = {}, theirs[4] = {}, fresh[4] = {}, jump = 0, off = 0;
+                double before[4] = {};
+                run(100, before, nullptr);
+                run(2000, nullptr, nullptr);
+                run(100, still, nullptr);
+                printf("beer in the hand: arms still coming down from the round before %.2f %.2f, then %.2f %.2f\n", before[0], before[1], still[0], still[1]);
+                press(3, 0);
+                press(3, 1);
+                run(600, mine, &jump);
+                bool elbow = me.elbow_low(0.7), others = friend_near.elbow_kept();
+                auto spine = reinterpret_cast<uintptr_t (*)(void*, float*, float*, float*, uint8_t)>(find("head turn", 0x53A6A0));
+                auto leaned = [&](Person& who) {
+                    float m[3][9];
+                    if (!spine || spine(who.body.data(), m[0], m[1], m[2], 0) != 11 || m[0][4] != 1.0f || m[1][4] != 1.0f) return -99.0;
+                    float plain[9];
+                    head_of(who.body.data(), plain);
+                    double same = 0, over = 0;
+                    for (int i = 0; i < 3; ++i) same += m[2][3 + i] * plain[3 + i], over += m[2][3 + i] * plain[6 + i];
+                    return std::atan2(over, same) * 57.29578;
+                };
+                double mine_back = leaned(me), others_back = leaned(friend_near);
+                for (int k = 0; k < 24; ++k) {
+                    double pitch = k % 3 * 0.9 - 0.9, turned = k / 3 % 4 * 0.35;
+                    bool woman = k >= 12;
+                    me.look(pitch);
+                    me.stand(woman, turned);
+                    g_head_up = k % 2 ? -pitch * 0.5 : 0.0;
+                    me.game_step();
+                    arm(me.body.data());
+                    me.game_step();
+                    arm(me.body.data());
+                    double rim[3];
+                    rim_place(me.hand(), turn(), me.kick(), woman && kBeer == 14 ? -0.052 : -0.047, rim);
+                    double head[3];
+                    me.head(woman, pitch, turned, head);
+                    double back = g_head_up + std::max(0.0, -0.1745 - pitch - g_head_up) * 0.85 + 0.3142 * std::clamp((1.0472 - pitch - g_head_up) / 0.6981, 0.0, 1.0), far_out = woman ? 0.099 : 0.106;
+                    double lip_up = head[1] - 0.030 * std::cos(back) + far_out * std::sin(back), lip_out = head[2] + far_out * std::cos(back) + 0.030 * std::sin(back);
+                    off = std::max(off, std::fabs(std::hypot(rim[0] - head[0], rim[1] - lip_up, rim[2] - lip_out) - 0.0278));
+                }
+                g_head_up = 0;
+                me.look(0);
+                me.stand(false, 0.7);
+                for (int i = 0; i < 2; ++i) {
+                    me.game_step();
+                    arm(me.body.data());
+                }
+                press(3, 0);
+                run(1700, nullptr, &jump);
+                bool elbows = g_solver && elbow && others && me.elbow_kept();
+                bool heads = std::fabs(mine_back - 18.0) < 0.5 && others_back == 0.0 && leaned(me) == 0.0;
+                bool back = me.turned_by() == 0.0 && std::fabs(me.hand()[2] - 0.3f) < 1e-6 && std::fabs(me.hand()[0]) < 1e-6;
+                std::vector<uint8_t> p(14, 0);
+                float v[3] = {static_cast<float>(px + 3.2), 71.0f, static_cast<float>(pz)};
+                p[0] = 1;
+                memcpy(&p[2], v, sizeof(v));
+                deliver(g_drink, "roadworks_core.drink", p);
+                run(500, theirs, nullptr);
+                friend_near.hold(0);
+                friend_near.game_step();
+                arm(friend_near.body.data());
+                bool dropped = friend_near.turned_by() == 0.0;
+                auto figure = reinterpret_cast<uintptr_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(find("character drawing", 0x720D00));
+                auto in_hand = [&](Person& who) {
+                    g_drawn_id = -1;
+                    bool whole = figure && figure(1, reinterpret_cast<uint64_t>(who.body.data()), 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1500000000077ull) == 1500000000077ull;
+                    return whole ? g_drawn_id : -2;
+                };
+                auto sip_to = [&](Person& who, int left_before, int left_after) {
+                    who.hold(kBeer, left_before);
+                    run(50, nullptr, nullptr);
+                    press(0, 0);
+                    sips(0);
+                    press(left_before, 0);
+                    press(left_before, 1);
+                    who.hold(left_after ? kBeer : 0, left_after);
+                };
+                double last_most[3] = {}, last_gone[3] = {};
+                sips(0);
+                sip_to(me, 1, 0);
+                run(700, last_most, nullptr);
+                bool last_kept = last_most[0] > 0.9 && me.held() == 0 && in_hand(me) == kBeer && g_drawn_left == 0 && me.held() == 0 && me.raised() == 1.0f && leaned(me) > 10.0;
+                run(1700, nullptr, nullptr);
+                bool last_ends = in_hand(me) == 0 && me.turned_by() == 0.0 && leaned(me) == 0.0;
+                me.hold(kBeer, 2);
+                run(50, nullptr, nullptr);
+                me.hold(0, 0);
+                run(50, last_gone, nullptr);
+                bool last_drop = in_hand(me) == 0 && last_gone[0] == 0.0;
+                sips(0);
+                sip_to(me, 2, 1);
+                run(600, nullptr, nullptr);
+                me.hold(0, 0);
+                run(30, nullptr, nullptr);
+                last_drop = last_drop && in_hand(me) == 0 && me.turned_by() == 0.0;
+                sips(0);
+                sip_to(me, 1, 0);
+                run(400, nullptr, nullptr);
+                last_drop = last_drop && in_hand(me) == kBeer;
+                me.pick(4);
+                run(30, nullptr, nullptr);
+                last_drop = last_drop && in_hand(me) == 0 && me.turned_by() == 0.0;
+                me.pick(3);
+                run(30, nullptr, nullptr);
+                last_drop = last_drop && in_hand(me) == 0;
+                auto near_case = [&](int before, int after, bool gone_first) {
+                    friend_near.hold(0, 0);
+                    run(30, nullptr, nullptr);
+                    friend_near.hold(kBeer, before);
+                    run(50, nullptr, nullptr);
+                    if (gone_first) friend_near.hold(after ? kBeer : 0, after), run(80, nullptr, nullptr);
+                    p[1] = 0;
+                    deliver(g_drink, "roadworks_core.drink", p);
+                    if (!gone_first) friend_near.hold(after ? kBeer : 0, after);
+                    run(700, nullptr, nullptr);
+                    int shown = in_hand(friend_near);
+                    if (after) friend_near.hold(0, 0), run(30, nullptr, nullptr), shown = in_hand(friend_near);
+                    return shown;
+                };
+                bool last_near = near_case(1, 0, true) == kBeer && near_case(1, 0, false) == kBeer && near_case(2, 1, true) == 0 && near_case(2, 1, false) == 0;
+                printf("beer in the hand: the can stays up to the end of the last sip %s, is gone after it %s, a dropped can or another slot shows none %s, the same for somebody else %s\n", last_kept ? "yes" : "NO", last_ends ? "yes" : "NO",
+                       last_drop ? "yes" : "NO", last_near ? "yes" : "NO");
+                me.hold(kBeer, 4);
+                run(50, nullptr, nullptr);
+                sips(0);
+                press(4, 0);
+                press(4, 1);
+                run(450, fresh, nullptr);
+                bool waits = fresh[0] == 0.0;
+                run(800, fresh, nullptr);
+                press(4, 0);
+                on_roadworks(0);
+                pass();
+                bool put_back = memcmp(row_of_beer() + 0x54, own_row, sizeof(kRow14)) == 0 && row_of_beer()[0xC4] == own_flags && std::fabs(number(0x94) + (kBeer == 14 ? 0.23f : 0.0f)) < 1e-6;
+                counts = counts && most_smg() == 40;
+                int calls = g_posed;
+                bool passes = arm(me.body.data()) == 9 && g_posed == calls + 1;
+                on_roadworks(-1);
+                pass();
+                double lifted = 0.9;
+                bool only_me = still[0] == 0 && mine[0] > lifted && mine[1] == 0 && mine[2] == 0 && mine[3] == 0;
+                bool only_near = theirs[0] == 0 && theirs[1] > lifted && theirs[2] == 0 && theirs[3] == 0;
+                bool opens = waits && fresh[0] > lifted;
+                ok_hold = pops && last_kept && last_ends && last_drop && last_near && elbows && heads && counts && left_alone && one_hand && only_me && off < 0.004 && jump < 0.25 && back && only_near && dropped && opens && put_back && passes;
+                printf("beer in the hand: the elbow stays low while drinking %s, the head leans back %.0f degrees and only the drinker's %s\n", elbows ? "yes" : "NO", mine_back, heads ? "yes" : "NO");
+                printf("beer in the hand: the count is out of 4 on a Roadworks server and the game's own 40 elsewhere %s\n", counts ? "yes" : "NO");
+                printf("beer in the hand: both hands off a Roadworks server %s, one on it %s, both again afterwards %s; a sip lifts only the own can %s, its rim %.0f mm from the "
+                       "place before the mouth at worst, on both bodies, looking ahead, up and down and with the chest turned, biggest step %.2f rad, back in place after %s; somebody else's sip lifts only theirs %s, gone when "
+                       "the can is put away %s; a fresh can waits for the opening %s: %s\n",
+                       left_alone ? "yes" : "NO", one_hand ? "yes" : "NO", put_back ? "yes" : "NO", only_me ? "yes" : "NO", off * 1000, jump, back ? "yes" : "NO",
+                       only_near ? "yes" : "NO", dropped ? "yes" : "NO", opens ? "yes" : "NO", ok_hold && passes ? "yes" : "NO");
+            } else printf("beer in the hand: the test could not reach the mod's code: NO\n");
+            if (!ok_hold) ++failures;
+        }
+        g_row = 14;
+        serve(14);
+        {
+            if (!effects()) ++failures;
+            auto tipsy = reinterpret_cast<void (*)(void*, void*, void*, double, int)>(GetProcAddress(dll, "rwc_tipsy"));
+            auto type = reinterpret_cast<const void* (*)(const char*)>(GetProcAddress(dll, "rwc_type"));
+            auto heard = reinterpret_cast<int (*)(void*, int)>(GetProcAddress(dll, "rwc_knife"));
+            void (*mix)(void*, void*, const void*, uint32_t) = nullptr;
+            uintptr_t (*send)(void*, void*, void*) = nullptr;
+            for (const Hooked& h : g_hooks) {
+                if (h.what == "sound mix") mix = reinterpret_cast<decltype(mix)>(h.detour);
+                if (h.what == "player input") send = reinterpret_cast<decltype(send)>(h.detour);
+                if (h.what == "player input event") g_push_detour = reinterpret_cast<decltype(g_push_detour)>(h.detour);
+            }
+            bool ok_drunk = tipsy && type && heard && mix && send && g_push_detour && g_drink;
+            if (ok_drunk) {
+                const void* game_type = type(".?AUc_game_state_simulation@@");
+                g_keys_type = type(".?AUc_client_to_server_request_set_input_buttons@@");
+                g_stick_type = type(".?AUc_client_to_server_request_set_input_move@@");
+                ok_drunk = game_type && g_keys_type && g_stick_type;
+                uint8_t* sim = state.game.data();
+                std::vector<uint8_t> self(kInputPlace + 16, 0), device(0x400, 0);
+                memcpy(self.data() + kInputPlace, &sim, sizeof(sim));
+                memcpy(sim, &game_type, sizeof(game_type));
+                sim[0x1A20] = 4;
+                float ahead = 1.0f;
+                memcpy(sim + 0x1A54, &ahead, 4);
+
+                tipsy(reinterpret_cast<void*>(&mix_stub), reinterpret_cast<void*>(&send_stub), reinterpret_cast<void*>(&push_stub), 0, 0);
+                g_sent = Sent{};
+                bool quiet = send(self.data(), nullptr, nullptr) == 5 && g_sent.keys == 0 && g_sent.stick == 0;
+                tipsy(nullptr, nullptr, nullptr, 1.0, 1);
+                sim[0x1A61] = sim[0x1A63] = 1;
+                send(self.data(), nullptr, nullptr);
+                bool slipped = g_sent.keys >= 1 && g_sent.stick >= 1;
+                tipsy(nullptr, nullptr, nullptr, 1.0, 0);
+                int changes = 0;
+                uint64_t last = 4;
+                for (int i = 0; i < 500 && changes < 2; ++i) {
+                    Sleep(10);
+                    send(self.data(), nullptr, nullptr);
+                    if (g_sent.held != last) ++changes, last = g_sent.held;
+                }
+                bool real = sim[0x1A20] == 4 && memcmp(sim + 0x1A54, &ahead, 4) == 0;
+                tipsy(nullptr, nullptr, nullptr, 0, 1);
+                send(self.data(), nullptr, nullptr);
+                bool back = g_sent.held == 4 && g_sent.x == 0.0f && g_sent.y == 1.0f;
+                printf("drunk keys: sober sends nothing extra %s, a slip reaches the sent keys %s, the real keys stay as they are %s, sober again sends them as they are %s\n",
+                       quiet ? "yes" : "NO", slipped && changes == 2 ? "yes" : "NO", real ? "yes" : "NO", back ? "yes" : "NO");
+
+                uint32_t rate = 44100, format = 5, channels = 2;
+                memcpy(device.data() + 0xC, &rate, 4);
+                memcpy(device.data() + 0x334, &format, 4);
+                memcpy(device.data() + 0x338, &channels, 4);
+                std::vector<float> out(44100 * 2 * 2);
+                auto run = [&] { for (size_t i = 0; i < out.size() / 2; i += 441) mix(device.data(), &out[i * 2], nullptr, 441); return loud(out, out.size() / 2, out.size()); };
+                double clear = run();
+                tipsy(nullptr, nullptr, nullptr, 1.0, 0);
+                double muffled = run();
+                format = 2;
+                memcpy(device.data() + 0x334, &format, 4);
+                double unknown = run();
+                tipsy(nullptr, nullptr, nullptr, 0, 0);
+                bool mixed = clear > 0.35 && muffled < 0.05 && unknown > 0.35;
+                printf("drunk mix: a 5000 Hz tone is %.3f sober and %.3f drunk, an unknown sound form is left alone (%.3f): %s\n", clear, muffled, unknown, mixed ? "yes" : "NO");
+
+                auto view = [&](size_t at) { float v; memcpy(&v, sim + at, 4); return v; };
+                uint8_t closed = state[0x4F8];
+                auto swing = [&](double level, uint8_t map) {
+                    float zero = 0;
+                    memcpy(sim + 0xF98, &zero, 4);
+                    memcpy(sim + 0xF9C, &zero, 4);
+                    state[0x4F8] = map;
+                    tipsy(nullptr, nullptr, nullptr, level, 0);
+                    float most = 0;
+                    for (int i = 0; i < 60; ++i) Sleep(16), hook(state.data(), nullptr, nullptr, nullptr, nullptr), most = std::max(most, std::fabs(view(0xF98)) + std::fabs(view(0xF9C)));
+                    return most;
+                };
+                float drunk_view = swing(1, 1), sober_view = swing(0, 1), map_view = swing(1, 0);
+                state[0x4F8] = closed;
+                tipsy(nullptr, nullptr, nullptr, 0, 0);
+                bool looked = drunk_view > 0.05f && drunk_view < 1.2f && sober_view == 0 && map_view == 0;
+                printf("drunk view: drifts %.3f in a second, sober %.3f, with the big map open %.3f: %s\n", drunk_view, sober_view, map_view, looked ? "yes" : "NO");
+
+                auto sip_at = [&](double x, double z, uint8_t fresh) {
+                    std::vector<uint8_t> p(14);
+                    float v[3] = {static_cast<float>(x), 71.2f, static_cast<float>(z)};
+                    p[0] = 1, p[1] = fresh;
+                    memcpy(p.data() + 2, v, sizeof(v));
+                    deliver(g_drink, "roadworks_core.drink", p);
+                };
+                set_matrix(px, 71.8, pz, 0.0);
+                hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                int before = heard(nullptr, 5);
+                sip_at(px + 4, pz, 0);
+                bool near_by = heard(nullptr, 5) == before + 1 && heard(nullptr, 6) == 2 && heard(nullptr, 2) > heard(nullptr, 1);
+                sip_at(px + 4, pz, 1);
+                near_by = near_by && heard(nullptr, 5) == before + 2 && heard(nullptr, 6) == 1;
+                sip_at(px + 30, pz, 0);
+                bool far_off = heard(nullptr, 5) == before + 2;
+                printf("drink nearby: heard 4 m to the right, louder on that side, opening and sip apart %s, not at 30 m %s\n", near_by ? "yes" : "NO", far_off ? "yes" : "NO");
+                memset(sim, 0, 8);
+                ok_drunk = ok_drunk && quiet && slipped && changes == 2 && real && back && mixed && looked && near_by && far_off;
+            } else printf("drunk: the test could not reach the mod's code: NO\n");
+            if (!ok_drunk) ++failures;
+        }
+        {
+            auto knife = reinterpret_cast<int (*)(void*, int)>(GetProcAddress(dll, "rwc_knife"));
+            auto types = reinterpret_cast<void (*)(const void**, const void**)>(GetProcAddress(dll, "rwc_knife_types"));
+            using EventsFn = uintptr_t (*)(void*, void*, void*, void*, void*, void*);
+            EventsFn events = nullptr;
+            for (const Hooked& h : g_hooks)
+                if (h.what == "server events") events = reinterpret_cast<EventsFn>(h.detour);
+            bool ok_knife = knife && types && events && g_stab;
+            if (ok_knife) {
+                const void *simulation_type = nullptr, *scene_type = nullptr;
+                types(&simulation_type, &scene_type);
+                size_t holder = static_cast<size_t>(knife(nullptr, 0)), inner = static_cast<size_t>(knife(nullptr, 4));
+                knife(reinterpret_cast<void*>(&blood_stub), 0);
+                std::vector<uint8_t> game_state(holder + 64, 0), simulation(0x100, 0), scene(0x100, 0);
+                int options = 0;
+                memcpy(simulation.data(), &simulation_type, sizeof(void*));
+                memcpy(scene.data(), &scene_type, sizeof(void*));
+                void* at = simulation.data();
+                memcpy(game_state.data() + holder, &at, sizeof(at));
+                at = scene.data();
+                memcpy(simulation.data() + inner, &at, sizeof(at));
+                auto stab = [&](double x, double y, double z, float damage, size_t size) {
+                    std::vector<uint8_t> p(size, 0);
+                    float v[7] = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), 1.0f, 0.0f, 0.0f, damage};
+                    p[0] = 1;
+                    memcpy(&p[1], v, std::min(sizeof(v), size - 1));
+                    deliver(g_stab, "roadworks_core.stab", p);
+                };
+                set_matrix(px, 71.8, pz, 90.0);
+                hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                int before = knife(nullptr, 5);
+                stab(px, 71.2, pz - 3, 35.0f, 29);
+                int heard = knife(nullptr, 5) - before, left = knife(nullptr, 1), right = knife(nullptr, 2);
+                bool waits = g_sprayed.calls == 0;
+                uintptr_t passed = events(game_state.data(), nullptr, nullptr, nullptr, nullptr, &options);
+                bool sprayed = g_sprayed.calls == 1 && g_sprayed.holder == simulation.data() + inner && g_sprayed.options == &options && g_sprayed.damage == 50.0f &&
+                               g_sprayed.scale == 1.0f && g_sprayed.skip == 0 && g_sprayed.wet == 0 && std::fabs(g_sprayed.place[0] - px) < 0.01 &&
+                               std::fabs(g_sprayed.place[1] - 71.2) < 0.01 && std::fabs(g_sprayed.place[2] - (pz - 3)) < 0.01 && g_sprayed.way[0] == 1.0f;
+                events(game_state.data(), nullptr, nullptr, nullptr, nullptr, &options);
+                bool once = g_sprayed.calls == 1 && passed == 7 && g_events_calls == 2;
+                auto drain = [&] {
+                    for (int i = 0; i < 12; ++i) {
+                        Sleep(40);
+                        events(game_state.data(), nullptr, nullptr, nullptr, nullptr, &options);
+                    }
+                };
+                drain();
+                int spurts = g_sprayed.calls;
+                once = once && spurts == 5;
+                stab(px - 300, 71.2, pz, 35.0f, 29);
+                bool quiet = knife(nullptr, 5) - before == heard;
+                events(game_state.data(), nullptr, nullptr, nullptr, nullptr, &options);
+                drain();
+                bool far_blood = g_sprayed.calls == 2 * spurts;
+                stab(px + 3, 71.2, pz, 35.0f, 28);
+                stab(px + 3, 71.2, pz, std::numeric_limits<float>::quiet_NaN(), 29);
+                events(game_state.data(), nullptr, nullptr, nullptr, nullptr, &options);
+                bool bad = g_sprayed.calls == 2 * spurts && knife(nullptr, 5) - before == heard;
+                stab(px + 3, 71.2, pz, 35.0f, 29);
+                int ahead_left = knife(nullptr, 1), ahead_right = knife(nullptr, 2);
+                Sleep(2200);
+                events(game_state.data(), nullptr, nullptr, nullptr, nullptr, &options);
+                bool stale = g_sprayed.calls == 2 * spurts;
+                memcpy(simulation.data(), &scene_type, sizeof(void*));
+                stab(px + 3, 71.2, pz, 35.0f, 29);
+                events(game_state.data(), nullptr, nullptr, nullptr, nullptr, &options);
+                bool other = g_sprayed.calls == 2 * spurts;
+                bool sound = heard == 1 && right > left && left > 0 && quiet && ahead_left == ahead_right && ahead_left > 0;
+                ok_knife = sound && waits && sprayed && once && far_blood && bad && stale && other;
+                printf("knife: the stab sound from the mod's files is played once for a hit 3 m to the right, left %d right %d of 1000, the same in both ears "
+                       "for a hit straight ahead (%d, %d), and not for a hit 300 m away: %s; a hit's blood waits for the game's event code and is sprayed "
+                       "%d times there with the game's scene and options: %s; a second hit is sprayed too: %s; a bad message does nothing: %s; a hit 2 s old "
+                       "shows no blood: %s; an unknown scene is left alone: %s\n",
+                       left, right, ahead_left, ahead_right, sound ? "yes" : "NO", spurts, waits && sprayed && once ? "yes" : "NO", far_blood ? "yes" : "NO",
+                       bad ? "yes" : "NO", stale ? "yes" : "NO", other ? "yes" : "NO");
+            } else {
+                printf("knife: the test could not reach the mod's knife code\n");
+            }
+            if (!ok_knife) ++failures;
+        }
         set_matrix(px, 71.8, pz, 0.0);
         hook(state.data(), nullptr, nullptr, nullptr, nullptr);
         Sleep(300);
@@ -1433,6 +2478,70 @@ int wmain(int argc, wchar_t** argv)
                "%s\n",
                plain.n, line.n, line.min_x, line.max_x, line.min_y, line.max_y, self.cx, self.cy, no_ring ? "yes" : "NO", paused.n, ok_route ? "yes" : "NO");
         if (!ok_route) ++failures;
+
+        if (routes) routes(1);
+        std::vector<uint8_t> leg(21, 0);
+        float lf[4] = {static_cast<float>(px + 40), static_cast<float>(pz), jx, jz};
+        leg[0] = 1;
+        memcpy(&leg[1], lf, sizeof(lf));
+        leg[17] = 0, leg[18] = 255, leg[19] = 0;
+        Box before_party = spot(0, 255, 0);
+        deliver(g_party, "roadworks_core.party_routes", leg);
+        Box member;
+        for (int i = 0; i < 40 && member.n < 200; ++i) {
+            Sleep(100);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            member = spot(0, 255, 0);
+        }
+        leg[17] = 9;
+        leg.push_back(0);
+        deliver(g_party, "roadworks_core.party_routes", leg);
+        leg.pop_back();
+        Sleep(400);
+        hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+        Box party_kept = spot(0, 255, 0);
+        deliver(g_party, "roadworks_core.party_routes", std::vector<uint8_t>(1, 0));
+        Box left_party = member;
+        for (int i = 0; i < 30 && left_party.n > 0; ++i) {
+            Sleep(100);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            left_party = spot(0, 255, 0);
+        }
+        if (routes) routes(0);
+        bool ok_party = g_party && before_party.n == 0 && member.n >= 30 && party_kept.n == member.n && left_party.n == 0;
+        printf("party: a member's way to where they are going is drawn from the member, %d px (none before: %s), a bad message keeps it (%d px), and it goes "
+               "when the list is empty: %s\n",
+               member.n, before_party.n == 0 ? "yes" : "NO", party_kept.n, ok_party ? "yes" : "NO");
+        if (!ok_party) ++failures;
+        auto goal = [&](double fx, double fz, double tx, double tz) {
+            std::vector<uint8_t> one(21, 0);
+            float v[4] = {static_cast<float>(fx), static_cast<float>(fz), static_cast<float>(tx), static_cast<float>(tz)};
+            one[0] = 1;
+            memcpy(&one[1], v, sizeof(v));
+            one[17] = 0, one[18] = 255, one[19] = 0;
+            deliver(g_party, "roadworks_core.party_routes", one);
+            Box seen;
+            for (int i = 0; i < 10; ++i) {
+                Sleep(60);
+                hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                seen = spot(0, 255, 0);
+            }
+            return seen;
+        };
+        Box near_goal = goal(px + 60, pz + 10, px + 60, pz);
+        Box far_goal = goal(px + 2000, pz + 10, px + 2000, pz);
+        deliver(g_party, "roadworks_core.party_routes", std::vector<uint8_t>(1, 0));
+        Box no_goal;
+        for (int i = 0; i < 10; ++i) {
+            Sleep(60);
+            hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            no_goal = spot(0, 255, 0);
+        }
+        bool ok_goal = near_goal.n > far_goal.n && far_goal.n > 10 && near_goal.min_x > self.cx + 10 && far_goal.min_x > self.cx + 30 && no_goal.n == 0;
+        printf("party: where a member is going has a dot on the minimap and the ring lit that way: %d px near, %d px of ring alone for one 2 km off, x %d to %d and "
+               "%d to %d (you are at %.0f), %d once the list is empty: %s\n",
+               near_goal.n, far_goal.n, near_goal.min_x, near_goal.max_x, far_goal.min_x, far_goal.max_x, self.cx * 1.0, no_goal.n, ok_goal ? "yes" : "NO");
+        if (!ok_goal) ++failures;
         if (line.n > 0) {
             if (routes) routes(1);
             deliver(g_waypoints, "roadworks_core.waypoints", job);
@@ -1455,6 +2564,72 @@ int wmain(int argc, wchar_t** argv)
             state[0x4F8] = 1;
             hook(state.data(), nullptr, nullptr, nullptr, nullptr);
             bool ok_big = big.n > 300 && big.max_x - big.min_x + big.max_y - big.min_y > 300 && big.min_x < W / 2 + 12 && big.max_x > W / 2 - 12 && odd.n == 0;
+            {
+                deliver(g_waypoints, "roadworks_core.waypoints", clear);
+                view[0] = 1 / half_w, view[12] = -px / half_w;
+                memcpy(state.data() + 0x7A0, view, sizeof(view));
+                auto settle = [&](bool open) {
+                    state[0x4F8] = 1;
+                    for (int i = 0; i < 8; ++i) Sleep(100), hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                    state[0x4F8] = open ? 0 : 1;
+                    hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                };
+                settle(true);
+                Box unset = spot(90, 90, 90);
+                double pin[3] = {px + 420, 5.0, pz + 160};
+                memcpy(state.data() + 0xAE8, pin, sizeof(pin));
+                state[0x5D4] = 1;
+                settle(true);
+                Box grey = spot(90, 90, 90);
+                int on_pin = 0;
+                auto under = [&](size_t which, bool chat) {
+                    glViewport(0, 0, W, H);
+                    glClearColor(0.35f, 0.5f, 0.7f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    reinterpret_cast<void (*)(void*, void*, void*, void*, uintptr_t, void*)>(draw_detour)(state.data(), nullptr, state.data() + which, nullptr, 0, nullptr);
+                    if (chat) {
+                        glEnable(GL_SCISSOR_TEST);
+                        glScissor(grey.min_x, grey.min_y, (grey.max_x - grey.min_x) / 2, grey.max_y - grey.min_y + 1);
+                        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                        glClear(GL_COLOR_BUFFER_BIT);
+                        glDisable(GL_SCISSOR_TEST);
+                    }
+                    std::vector<uint8_t> now(size_t(W) * H * 4);
+                    int before = 0, after = 0;
+                    on_pin = 0;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        if (pass) g_present(window.dc, nullptr);
+                        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, now.data());
+                        for (size_t k = 0; k < now.size(); k += 4)
+                            if (std::abs(now[k] - 90) < 3 && std::abs(now[k + 1] - 90) < 3 && std::abs(now[k + 2] - 90) < 3) ++(pass ? after : before);
+                    }
+                    return std::make_pair(before, after);
+                };
+                std::pair<int, int> open_map = under(0x5D8, false), chat = under(0x5D8, true), elsewhere = under(0x100, false);
+                GLenum wrong = glGetError();
+                state[0x5D4] = 0;
+                settle(true);
+                Box taken = spot(90, 90, 90);
+                state[0x5D4] = 1;
+                settle(false);
+                Box small = spot(90, 90, 90);
+                state[0x5D4] = 0;
+                settle(true);
+                bool ok_pin = unset.n == 0 && grey.n > 300 && grey.min_x < W / 2 + 12 && small.n > 50 && taken.n == 0;
+                printf("waypoint: none on the map draws nothing (%d px), your own one gets a grey way, %d px from x %d to %d, %d on the minimap, and it goes with the waypoint (%d px): %s\n",
+                       unset.n, grey.n, grey.min_x, grey.max_x, small.n, taken.n, ok_pin ? "yes" : "NO");
+                if (!ok_pin) ++failures;
+                bool ok_under = wrong == 0 && open_map.first == grey.n && open_map.second == grey.n && chat.first > 50 && chat.first < grey.n && chat.second == chat.first &&
+                                elsewhere.first == 0 && elsewhere.second == grey.n && g_map_draws == 3;
+                printf("big map: the way is drawn right after the game's map (%d px, %d at the end of the frame), what the game draws after it stays on top (%d, %d), and a map "
+                       "on a screen in the world is left alone (%d, then %d): %s\n",
+                       open_map.first, open_map.second, chat.first, chat.second, elsewhere.first, elsewhere.second, ok_under ? "yes" : "NO");
+                if (!ok_under) ++failures;
+                state[0x4F8] = 1;
+                hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+                deliver(g_waypoints, "roadworks_core.waypoints", job);
+                for (int i = 0; i < 8; ++i) Sleep(100), hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+            }
             printf("big map: with the map open the way is drawn across it, %d px from x %d to %d and y %d to %d (the middle is %d,%d), and nothing when its view "
                    "does not fit the window (%d px): %s\n",
                    big.n, big.min_x, big.max_x, big.min_y, big.max_y, W / 2, H / 2, odd.n, ok_big ? "yes" : "NO");

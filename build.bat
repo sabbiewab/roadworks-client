@@ -22,7 +22,7 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
 
 :msvc
 set "FLAGS=/nologo /std:c++20 /permissive- /O2 /EHsc /MT /utf-8 /W4 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /Isrc /I%SDK% /Fobuild\ /Fdbuild\"
-set "LIBS=user32.lib kernel32.lib gdi32.lib opengl32.lib"
+set "LIBS=user32.lib kernel32.lib gdi32.lib opengl32.lib winmm.lib"
 cl %FLAGS% /LD src\roadworks_client.cpp /Fe:build\roadworks_client.dll /link /NOLOGO %LIBS% || exit /b 1
 cl %FLAGS% /DROADWORKS_CLIENT_BETA /LD src\roadworks_client.cpp /Fe:build\roadworks_client_beta.dll /link /NOLOGO %LIBS% || exit /b 1
 if /i "%~1"=="test" (
@@ -37,6 +37,7 @@ mkdir "%OUT%" || exit /b 1
 copy /y build\roadworks_client.dll "%OUT%\" >nul || exit /b 1
 for %%f in (mod.ini README.md CHANGELOG.md settings.default.ini settings.schema.json) do copy /y "%%f" "%OUT%\" >nul || exit /b 1
 if exist LICENSE copy /y LICENSE "%OUT%\" >nul
+xcopy /e /i /y /q assets "%OUT%\assets" >nul || exit /b 1
 powershell -NoProfile -Command "Compress-Archive -Force -Path 'build\mod\roadworks_client' -DestinationPath 'roadworks_client.zip'" || exit /b 1
 set "BETA=build\mod\roadworks_client_beta"
 mkdir "%BETA%" || exit /b 1
@@ -44,5 +45,6 @@ copy /y build\roadworks_client_beta.dll "%BETA%\" >nul || exit /b 1
 for %%f in (README.md CHANGELOG.md settings.default.ini settings.schema.json) do copy /y "%%f" "%BETA%\" >nul || exit /b 1
 copy /y beta\mod.ini "%BETA%\" >nul || exit /b 1
 if exist LICENSE copy /y LICENSE "%BETA%\" >nul
+xcopy /e /i /y /q assets "%BETA%\assets" >nul || exit /b 1
 powershell -NoProfile -Command "Compress-Archive -Force -Path 'build\mod\roadworks_client_beta' -DestinationPath 'roadworks_client_beta.zip'" || exit /b 1
 echo Built build\mod\roadworks_client, roadworks_client_beta and their zips

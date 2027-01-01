@@ -26,6 +26,8 @@
      "description": "On: the game's own Clock setting is set to Hide. Off: it is set to Show."},
     {"id": "roadworks_items", "section": "items", "key": "roadworks_items", "type": "bool", "default": true, "restart": false,
      "description": "On: on the Roadworks servers the knife, wheat and the traffic cone have their own names and icons. Off: the game's own."},
+    {"id": "knife_volume", "section": "items", "key": "knife_volume", "type": "int", "min": 0, "max": 100, "default": 60, "restart": false,
+     "description": "How loud a knife hit or someone drinking a beer near you is. 0 = no sound. 0 to 100, default 60."},
     {"id": "server_temperature", "section": "weather", "key": "server_temperature", "type": "bool", "default": true, "restart": false,
      "description": "On: your game uses the season temperature the Roadworks server sets. Off: the game's own."}
   ]

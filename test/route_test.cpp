@@ -1,3 +1,5 @@
+#include <array>
+#include <map>
 #include "route.h"
 
 #include <cstdio>
@@ -54,7 +56,18 @@ int wmain(int argc, wchar_t** argv)
         if (!ok) ++failures;
     };
     {
-        std::vector<Tile> tiles(9);
+        std::vector<Tile> tiles(10);
+        for (int k = 0; k < 24; ++k) {
+            double a = 6.283185307 * k / 24, b = 6.283185307 * (k + 1) / 24;
+            auto at = [](double x, double z) { return Vertex{static_cast<float>(x), static_cast<float>(z), 0, 0, 0, 255}; };
+            Vertex v[4] = {at(200 + 6 * std::cos(a), 15000 + 6 * std::sin(a)), at(200 + 15 * std::cos(a), 15000 + 15 * std::sin(a)),
+                           at(200 + 15 * std::cos(b), 15000 + 15 * std::sin(b)), at(200 + 6 * std::cos(b), 15000 + 6 * std::sin(b))};
+            tiles[9].layer[kRoadLayer].insert(tiles[9].layer[kRoadLayer].end(), {v[0], v[1], v[2], v[0], v[2], v[3]});
+        }
+        strip(tiles[9], 200, 15013, 200, 15120, 8);
+        strip(tiles[9], 200, 14987, 200, 14880, 8);
+        strip(tiles[9], 213, 15000, 320, 15000, 8);
+        strip(tiles[9], 187, 15000, 80, 15000, 8);
         strip(tiles[0], 0, 0, 400, 0, 8);
         strip(tiles[0], 400, 0, 400, 400, 8);
         strip(tiles[1], 0, 1000, 100, 1000, 8);
@@ -128,8 +141,28 @@ int wmain(int argc, wchar_t** argv)
         check("the grass between two roads side by side is not driven over", found && length(xz) > 300);
         check("no route between roads 2 km apart", !graph.find(5, 0, 5000, 50, 7000, xz, half) && xz.empty());
         found = graph.find(200, 0, 150, 400, 398, xz, half);
-        check("from 150 m off the road the route starts at the nearest road", found && std::fabs(xz[0] - 200.0f) < 14 && xz[1] < 16);
-        check("nothing within 400 m gives no route", !graph.find(200, 0, 2000, 400, 398, xz, half));
+        check("from 150 m off the road the route starts where you stand and goes straight to the nearest road, drawn thin",
+              found && xz.size() >= 4 && xz[0] == 200.0f && xz[1] == 150.0f && std::fabs(xz[2] - 200.0f) < 14 && xz[3] < 16 && half[0] < 2.0f && half[1] > 3.0f);
+        found = graph.find(200, 0, 2, 400, 398, xz, half);
+        check("on the road the route has no such start", found && xz.size() >= 2 && std::hypot(xz[0] - 200.0f, xz[1] - 2.0f) < 8.0f && half[0] > 3.0f);
+        found = graph.find(200, 0, 1200, 400, 398, xz, half);
+        check("1.2 km off the road there is still a route", found && xz.size() >= 4 && xz[0] == 200.0f && xz[1] == 1200.0f && std::fabs(xz[2] - 400.0f) < 14 && xz[3] < 400.5f);
+        check("nothing within 2 km gives no route", !graph.find(200, 0, 2500, 400, 398, xz, half));
+        {
+            auto side = [&](double fz, double tz, double& low, double& high) {
+                low = 1e9, high = -1e9;
+                if (!graph.find(200, NAN, fz, 200, tz, xz, half)) return false;
+                for (size_t i = 0; i + 1 < xz.size(); i += 2)
+                    if (std::fabs(xz[i + 1] - 15000.0f) < 4.0f) low = std::min<double>(low, xz[i]), high = std::max<double>(high, xz[i]);
+                return low <= high;
+            };
+            double low = 0, high = 0, back_low = 0, back_high = 0;
+            bool south = side(15110, 14890, low, high), north = side(14890, 15110, back_low, back_high);
+            printf("  roundabouts: %zu; through one going south the line is at x %.1f to %.1f beside the island at 200, going north at %.1f to %.1f\n", graph.roundabouts(), low,
+                   high, back_low, back_high);
+            check("a roundabout is driven round on the right: west of the island going south, east of it going north",
+                  graph.roundabouts() == 1 && south && north && high < 193.5 && low > 185.0 && back_low > 206.5 && back_high < 215.0);
+        }
         int grass = graph.nearest(200, 7050, -1);
         double gx = 0, gz = 0;
         graph.where(grass, gx, gz);
@@ -196,8 +229,99 @@ int wmain(int argc, wchar_t** argv)
         found = graph.find(150, 31, 11400, 150, 11460, xz, half);
         printf("  a house between two streets 60 m apart: the route is %.0f m long\n", length(xz));
         check("a house between two streets is driven around, not through", found && length(xz) > 300 && length(xz) < 400);
+        {
+            std::vector<Tile> bored(1);
+            strip(bored[0], 0, 0, 200, 0, 8);
+            strip(bored[0], 300, 0, 500, 0, 8);
+            auto line = [&](float z) {
+                bored[0].outline.insert(bored[0].outline.end(), {200.0f, z - 0.2f, 300.0f, z - 0.2f, 300.0f, z + 0.2f, 200.0f, z + 0.2f});
+            };
+            route::Graph apart;
+            route::Ground flat;
+            apart.build(bored, flat);
+            bool before = apart.find(10, 0, 0, 490, 0, xz, half);
+            line(-3.6f);
+            line(3.6f);
+            route::Graph tunnel;
+            tunnel.build(bored, flat);
+            found = tunnel.find(10, 0, 0, 490, 0, xz, half);
+            printf("  two roads with a 100 m tunnel between: %zu tunnels linked, a route of %.0f m\n", tunnel.bores_linked(), length(xz));
+            check("a route goes through a tunnel the map draws as two thin lines", !before && found && tunnel.bores_linked() == 1 && length(xz) > 465 && length(xz) < 500);
+        }
+        {
+            route::Ground flat;
+            int past = 0;
+            for (int i = 0; i < 12; ++i) {
+                std::vector<Tile> cut(1);
+                float dx = 0.8575f, dz = 0.5145f, from = 100.0f + i * 0.7f, to = from + 5.5f;
+                strip(cut[0], 0, 0, dx * from, dz * from, 7);
+                strip(cut[0], dx * to, dz * to, dx * 220, dz * 220, 7);
+                route::Graph graph_cut;
+                graph_cut.build(cut, flat);
+                if (graph_cut.find(dx * 10, 0, dz * 10, dx * 210, dz * 210, xz, half) && length(xz) > 190 && length(xz) < 215) ++past;
+            }
+            printf("  a road with 5.5 m of it missing under a railway: crossed %d times of 12\n", past);
+            check("a road goes on past a few metres the map leaves out", past == 12);
+        }
+        {
+            route::Ground flat;
+            std::vector<Tile> twin(1);
+            for (float z : {-8.0f, 8.0f}) {
+                strip(twin[0], 0, z, 200, z, 13);
+                strip(twin[0], 320, z, 520, z, 13);
+            }
+            strip(twin[0], 260, -80, 260, 80, 8);
+            for (float z : {-15.5f, 15.5f})
+                for (float x = 190.0f; x < 330.0f; x += 35.0f) twin[0].outline.insert(twin[0].outline.end(), {x, z - 0.7f, x + 35.0f, z - 0.7f, x + 35.0f, z + 0.7f, x, z + 0.7f});
+            route::Graph highway;
+            highway.build(twin, flat);
+            bool eastward = highway.find(10, 0, -8, 510, -8, xz, half);
+            bool right = eastward && length(xz) > 480 && length(xz) < 520;
+            bool westward = highway.find(510, 0, 8, 10, 8, xz, half) && length(xz) > 480 && length(xz) < 520;
+            highway.find(510, 0, -8, 10, -8, xz, half);
+            bool wrong = false;
+            for (size_t k = 0; k + 1 < xz.size(); k += 2) wrong = wrong || (xz[k] > 210.0f && xz[k] < 310.0f && xz[k + 1] < 0.0f);
+            printf("  a highway with a tunnel for each way: %zu tunnels linked, east %d, west %d, against the traffic %d\n", highway.bores_linked(), right, westward, wrong);
+            check("a highway tunnel is driven through under the road that crosses it", highway.bores_linked() == 2 && right && westward);
+            std::vector<Tile> wide(1);
+            strip(wide[0], 0, 0, 200, 0, 12);
+            strip(wide[0], 300, 0, 500, 0, 12);
+            for (float z : {-9.0f, 9.0f}) wide[0].outline.insert(wide[0].outline.end(), {200.0f, z - 0.7f, 300.0f, z - 0.7f, 300.0f, z + 0.7f, 200.0f, z + 0.7f});
+            route::Graph road, house;
+            road.build(wide, flat);
+            bool driven = road.find(10, 0, 0, 490, 0, xz, half) && length(xz) > 465 && length(xz) < 500;
+            for (float x : {200.0f, 300.0f}) wide[0].outline.insert(wide[0].outline.end(), {x - 0.7f, -9.0f, x - 0.7f, 9.0f, x + 0.7f, 9.0f, x + 0.7f, -9.0f});
+            house.build(wide, flat);
+            check("a wide road goes through its tunnel, and not through a building as wide", driven && road.bores_linked() == 1 && house.bores_linked() == 0);
+            check("nobody is sent through a highway tunnel against the traffic", !wrong);
+        }
         found = graph.find(150, 31, 11425, 300, 11430, xz, half);
-        check("a route from inside a house starts on a street", found && xz.size() >= 2 && std::fabs(xz[1] - 11400.0f) < 6);
+        check("a route from inside a house goes straight to a street", found && xz.size() >= 4 && xz[1] == 11425.0f && std::fabs(xz[3] - 11400.0f) < 6);
+    }
+    {
+        std::vector<Tile> tiles(1);
+        strip(tiles[0], 0, 26000, 1000, 26000, 8);
+        strip(tiles[0], 300, 25951, 700, 25951, 72);
+        strip(tiles[0], 304, 25960, 304, 26004, 8);
+        strip(tiles[0], 696, 25960, 696, 26004, 8);
+        route::Ground ground;
+        route::Graph graph;
+        graph.build(tiles, ground);
+        std::vector<float> xz, half;
+        auto lowest = [&] {
+            float low = 1e30f;
+            for (size_t i = 1; i < xz.size(); i += 2) low = std::min(low, xz[i]);
+            return low;
+        };
+        bool there = graph.find(20, 0, 26000, 980, 26000, xz, half);
+        float east = lowest();
+        bool back = graph.find(980, 0, 26000, 20, 26000, xz, half);
+        float west = lowest();
+        bool into = graph.find(20, 0, 26000, 500, 25940, xz, half);
+        float end = xz.empty() ? 0.0f : xz.back();
+        printf("a yard beside a road: %zu places in the yard; past it the line goes no lower than z %.1f eastward and %.1f westward (the road is at 26000), into it it ends at z %.1f\n",
+               graph.yard_cells(), east, west, end);
+        check("a road past a yard is followed both ways, not the yard, and a place in the yard is still reached", there && back && into && graph.yard_cells() > 500 && east > 25994.0f && west > 25994.0f && end < 25950.0f);
     }
     {
         std::vector<Tile> tiles(4);
@@ -340,12 +464,13 @@ int wmain(int argc, wchar_t** argv)
         ULONGLONG loaded = GetTickCount64();
         route::Graph graph;
         graph.build(tiles, ground);
-        printf("real map: %d tiles, %zu triangles from %d height files in %llu ms; %zu road cells, %zu road ends, %zu with a height, %zu with two levels or more, %zu places, "
+        printf("roundabouts %zu; dirt road cells %zu; cells cut for buildings %zu; tunnels linked %zu:", graph.roundabouts(), graph.dirt_cells(), graph.house_cells(), graph.bores_linked()); for (size_t i = 0; i < graph.bores_linked(); ++i) { float ax, az, bx, bz; graph.bore_ends(i, ax, az, bx, bz); printf(" (%.0f,%.0f)-(%.0f,%.0f)", ax, az, bx, bz); } printf("; "); printf("real map: %d tiles, %zu triangles from %d height files in %llu ms; %zu road cells, %zu road ends, %zu with a height, %zu with two levels or more, %zu places, "
                "%d parts, built in %llu ms\n",
                count, ground.tri.size() / 9, ground.files, static_cast<unsigned long long>(loaded - began), graph.road_cells(), graph.road_ends(),
                graph.measured_cells(), graph.stacked_cells(), graph.size(), graph.parts(), static_cast<unsigned long long>(GetTickCount64() - loaded));
         printf("  %zu places are on a road with a way to drive, %zu underpasses opened, %zu on a highway, %zu in a town\n", graph.one_way_cells(), graph.tunnels(),
                graph.highway_cells(), graph.town_cells());
+        printf("  %zu places lie in a yard\n", graph.yard_cells());
         double px = argc > 5 ? _wtof(argv[4]) : -23112.5, pz = argc > 5 ? _wtof(argv[5]) : -18856.5;
         int at = graph.nearest(px, pz, -1);
         double ax = 0, az = 0;
@@ -433,6 +558,49 @@ int wmain(int argc, wchar_t** argv)
             }
             return 0;
         }
+        if (argc > 3 && std::wstring(argv[3]) == L"parts") {
+            std::map<int, std::array<double, 5>> box;
+            for (size_t i = 0; i < graph.size(); ++i) {
+                double x = 0, z = 0;
+                graph.where(static_cast<int>(i), x, z);
+                auto found = box.find(graph.part(static_cast<int>(i)));
+                if (found == box.end()) found = box.emplace(graph.part(static_cast<int>(i)), std::array<double, 5>{x, z, x, z, 0}).first;
+                auto& b = found->second;
+                b[0] = std::min(b[0], x), b[1] = std::min(b[1], z), b[2] = std::max(b[2], x), b[3] = std::max(b[3], z), b[4] += 1;
+            }
+            for (const auto& b : box)
+                if (b.second[4] >= 150) printf("P %6.0f cells, x %.0f to %.0f, z %.0f to %.0f\n", b.second[4], b.second[0], b.second[2], b.second[1], b.second[3]);
+            return 0;
+        }
+        if (argc > 3 && std::wstring(argv[3]) == L"gaps") {
+            std::vector<int> own;
+            for (size_t i = 0; at >= 0 && i < graph.size(); ++i)
+                if (graph.part(static_cast<int>(i)) == graph.part(at)) own.push_back(static_cast<int>(i));
+            std::vector<float> xz, half;
+            std::vector<int> through;
+            std::map<uint64_t, int> seen;
+            uint32_t seed = 777;
+            int wanted = argc > 4 ? _wtoi(argv[4]) : 300;
+            for (int r = 0; r < wanted && !own.empty(); ++r) {
+                seed = seed * 1664525u + 1013904223u;
+                int a = own[(seed >> 8) % own.size()];
+                seed = seed * 1664525u + 1013904223u;
+                int b = own[(seed >> 8) % own.size()];
+                double sx = 0, sz = 0, ex = 0, ez = 0;
+                graph.where(a, sx, sz);
+                graph.where(b, ex, ez);
+                if (!graph.find(sx, NAN, sz, ex, ez, xz, half, &through)) continue;
+                for (size_t i = 8; i + 8 < through.size(); ++i) {
+                    if (graph.mask(through[i])) continue;
+                    double x = 0, z = 0;
+                    graph.where(through[i], x, z);
+                    uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(std::floor(x / 24.0)))) << 32) | static_cast<uint32_t>(static_cast<int>(std::floor(z / 24.0)));
+                    if (seen[key]++ == 0) printf("G %.0f %.0f limit %d\n", x, z, graph.limit(through[i]));
+                }
+            }
+            printf("  %zu places\n", seen.size());
+            return 0;
+        }
         if (argc > 3 && std::wstring(argv[3]) == L"scan") {
             std::vector<int> own;
             for (size_t i = 0; at >= 0 && i < graph.size(); ++i)
@@ -440,7 +608,7 @@ int wmain(int argc, wchar_t** argv)
             std::vector<float> xz, half;
             std::vector<uint64_t> told;
             uint32_t seed = 12345;
-            int routes = 0, off = 0, bends = 0, steps = 0;
+            int routes = 0, off = 0, bends = 0, steps = 0, sways = 0;
             size_t points = 0;
             int wanted = argc > 4 ? _wtoi(argv[4]) : 60;
             for (int r = 0; r < wanted && !own.empty(); ++r) {
@@ -455,6 +623,13 @@ int wmain(int argc, wchar_t** argv)
                 ++routes;
                 size_t n = xz.size() / 2;
                 points += n;
+                double before = 0;
+                for (size_t i = 1; i + 1 < n; ++i) {
+                    double ux = xz[i * 2] - xz[i * 2 - 2], uz = xz[i * 2 + 1] - xz[i * 2 - 1], vx = xz[i * 2 + 2] - xz[i * 2], vz = xz[i * 2 + 3] - xz[i * 2 + 1];
+                    double turn = std::atan2(ux * vz - uz * vx, ux * vx + uz * vz) * 57.29578;
+                    if (std::fabs(turn) > 5.0 && std::fabs(before) > 5.0 && turn * before < 0) ++sways;
+                    if (std::fabs(turn) > 5.0 || std::fabs(turn) < 1.0) before = turn;
+                }
                 for (size_t i = 3; i + 3 < n; ++i) {
                     double x = xz[i * 2], z = xz[i * 2 + 1];
                     const char* what = nullptr;
@@ -464,7 +639,14 @@ int wmain(int argc, wchar_t** argv)
                         for (double dz = -8.0; dz <= 8.0; dz += 0.5)
                             for (double dx = -8.0; dx <= 8.0; dx += 0.5)
                                 if (graph.road_at(x + dx, z + dz)) least = std::min(least, std::hypot(dx, dz));
-                        if (least >= 1.5) what = "off the road", much = least, ++off;
+                        bool bored = false;
+                        for (size_t k = 0; !bored && k < graph.bores_linked(); ++k) {
+                            float fx, fz, gx, gz;
+                            graph.bore_ends(k, fx, fz, gx, gz);
+                            double dx = gx - fx, dz = gz - fz, t = std::clamp(((xz[i * 2] - fx) * dx + (xz[i * 2 + 1] - fz) * dz) / (dx * dx + dz * dz), 0.0, 1.0);
+                            bored = std::hypot(xz[i * 2] - fx - dx * t, xz[i * 2 + 1] - fz - dz * t) < 16.0;
+                        }
+                        if (least >= 1.5 && !bored) what = "off the road", much = least, ++off;
                     }
                     double ux = x - xz[i * 2 - 2], uz = z - xz[i * 2 - 1], vx = xz[i * 2 + 2] - x, vz = xz[i * 2 + 3] - z;
                     double ul = std::hypot(ux, uz), vl = std::hypot(vx, vz);
@@ -480,7 +662,7 @@ int wmain(int argc, wchar_t** argv)
                     printf("  %s at %.0f, %.0f (%.0f) on the route %.0f %.0f %.0f %.0f\n", what, x, z, much, sx, sz, ex, ez);
                 }
             }
-            printf("  %d routes, %zu points, %d off the road, %d sharp bends, %d long steps, %zu places\n", routes, points, off, bends, steps, told.size());
+            printf("  %d routes, %zu points, %d off the road, %d sharp bends, %d long steps, %d sways, %zu places\n", routes, points, off, bends, steps, sways, told.size());
             return 0;
         }
         int furthest = -1;
@@ -518,6 +700,10 @@ int wmain(int argc, wchar_t** argv)
                         if (gap >= 0 && !graph.mask(gap)) p[0] = 110, p[1] = 0, p[2] = 110;
                         continue;
                     }
+                    if (argc > 11 && std::wstring(argv[11]) == L"plain") {
+                        p[0] = p[1] = p[2] = 150;
+                        continue;
+                    }
                     int node = graph.nearest(x, z, -1);
                     bool two = graph.levels(node) > 1, apart = graph.shut(node) || sizes[static_cast<size_t>(graph.part(node))] != sorted[0];
                     p[0] = apart ? 40 : 255;
@@ -528,7 +714,7 @@ int wmain(int argc, wchar_t** argv)
                         int limit = graph.limit(node);
                         if (limit == 130) p[0] = 255, p[1] = 120, p[2] = 60;
                         if (limit == 50) p[0] = 0, p[1] = 220, p[2] = 255;
-                    } else if (!apart && graph.one_way(node, wx, wz)) {
+                    } else if (!apart && graph.one_way(graph.nearest(x, z, -1), wx, wz)) {
                         p[0] = 60;
                         p[1] = static_cast<uint8_t>(128 + 120 * wz);
                         p[2] = static_cast<uint8_t>(128 + 120 * wx);
@@ -538,7 +724,21 @@ int wmain(int argc, wchar_t** argv)
                 printf("  route to %.0f, %.0f: %.2f km in %zu points\n", _wtof(argv[6]), _wtof(argv[7]), length(xz) / 1000.0, xz.size() / 2);
                 for (size_t i = 0; i + 1 < xz.size(); i += 16)
                     printf("    %3zu: picture %4.0f, %4.0f, drawn %.1f m wide\n", i / 2, (xz[i] - vx) / scale + n / 2, n / 2 - (xz[i + 1] - vz) / scale, half[i / 2] * 2.0);
-                for (size_t i = 0; i + 3 < xz.size(); i += 2)
+                bool plain = argc > 11 && std::wstring(argv[11]) == L"plain";
+                for (size_t i = 0; plain && i + 3 < xz.size(); i += 2) {
+                    double ux = xz[i + 2] - xz[i], uz = xz[i + 3] - xz[i + 1], len = std::hypot(ux, uz);
+                    if (len < 1e-6) continue;
+                    for (int s = 0; s <= 40; ++s)
+                        for (int side = -1; side <= 1; ++side) {
+                            double hw = half[i / 2] + (half[std::min(i / 2 + 1, half.size() - 1)] - half[i / 2]) * s / 40.0;
+                            double x = xz[i] + ux * s / 40.0 + uz / len * hw * side, z = xz[i + 1] + uz * s / 40.0 - ux / len * hw * side;
+                            int qx = static_cast<int>(std::floor((x - vx) / scale)) + n / 2, qz = static_cast<int>(std::floor((z - vz) / scale)) + n / 2;
+                            if (qx < 0 || qz < 0 || qx >= n || qz >= n) continue;
+                            uint8_t* p = &image[(static_cast<size_t>(qz) * n + qx) * 3];
+                            p[0] = 0, p[1] = side ? 150 : 60, p[2] = 255;
+                        }
+                }
+                for (size_t i = 0; !plain && i + 3 < xz.size(); i += 2)
                     for (int s = 0; s <= 8; ++s) {
                         double x = xz[i] + (xz[i + 2] - xz[i]) * s / 8.0, z = xz[i + 1] + (xz[i + 3] - xz[i + 1]) * s / 8.0;
                         double w = argc > 11 && std::wstring(argv[11]) == L"thin" ? 1.2 : std::max(half[i / 2] / scale, 0.6);

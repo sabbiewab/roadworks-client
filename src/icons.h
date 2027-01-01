@@ -58,6 +58,19 @@ inline bool cone(double x, double y)
     return !((y >= 21.0 && y <= 26.5) || (y >= 35.0 && y <= 40.5));
 }
 
+inline bool beer(double x, double y)
+{
+    double side = std::fabs(x - 32.0);
+    if (y >= 3.0 && y <= 5.5) return x >= 29.0 && x <= 39.0;
+    if (y >= 7.0 && y <= 10.0) return side <= 12.5;
+    if (y < 11.5 || y > 61.0) return false;
+    if (y < 17.0) return side <= 12.5 + (y - 11.5) * 0.8;
+    if (y > 56.0) return side <= 16.9 - (y - 56.0) * 0.9;
+    if (y >= 24.0 && y <= 26.5) return false;
+    if (y >= 47.5 && y <= 50.0) return false;
+    return side <= 16.9;
+}
+
 inline int cover(Shape shape, int px, int py, int w, int h)
 {
     int hit = 0;
@@ -313,10 +326,11 @@ class Painter {
 public:
     void (*say)(const char*) = nullptr;
 
-    void add(const std::wstring& txtr, const std::wstring& xml, const char* what, std::initializer_list<std::pair<const char*, Shape>> regions)
+    void add(const std::wstring& txtr, const std::wstring& xml, const char* what, std::initializer_list<std::pair<const char*, Shape>> regions, int only = 0)
     {
         Target t;
         t.what = what;
+        t.only = only;
         t.ready = t.sheet.open(txtr, xml);
         for (const auto& r : regions) t.ready = t.ready && t.sheet.add(r.first, r.second);
         t.ready = t.ready && t.sheet.build();
@@ -331,7 +345,7 @@ public:
         return false;
     }
 
-    void frame(bool want)
+    void frame(bool want, int item = 0)
     {
         if (dead_ || targets_.empty()) return;
         if (want && !wanted_) next_ = 1, rest_until_ = 0;
@@ -362,7 +376,8 @@ public:
                     continue;
                 }
             }
-            if (want != t.painted) paint(t, want);
+            bool mine = want && (t.only == 0 || t.only == item);
+            if (mine != t.painted) paint(t, mine);
         }
         if (want && missing && now >= rest_until_) {
             bool fetched = false;
@@ -397,6 +412,7 @@ private:
         Sheet sheet;
         const char* what = "";
         bool ready = false, painted = false;
+        int only = 0;
         GLuint texture = 0;
         GLenum format = 0;
         ULONGLONG checked_ms = 0;

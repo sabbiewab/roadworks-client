@@ -42,6 +42,8 @@ struct Tile {
     double cx = 0, cz = 0;
     std::wstring folder;
     std::vector<Vertex> layer[kFillLayers];
+    std::vector<Vertex> field;
+    std::vector<float> outline;
 };
 
 inline bool read_file(const std::wstring& path, std::vector<uint8_t>& out)
@@ -145,15 +147,26 @@ inline bool parse_tile(const std::vector<uint8_t>& d, double cx, double cz, Tile
         for (size_t i = 0; i + 2 < ni; i += 3) {
             uint16_t idx[3];
             memcpy(idx, d.data() + off + i * 2, 6);
-            if (layer == kFieldLayer && !road[i / 3]) continue;
+            bool whole = layer == kFieldLayer && !road[i / 3];
             const uint8_t* colour = kPalette[layer == kFieldLayer ? kRoadLayer : layer];
             for (uint16_t k : idx) {
                 float p[3];
                 memcpy(p, d.data() + verts + size_t(k) * 12, 12);
-                out.push_back(Vertex{static_cast<float>(cx + p[0]), static_cast<float>(cz + p[2]), colour[0], colour[1], colour[2], 255});
+                (whole ? tile.field : out).push_back(Vertex{static_cast<float>(cx + p[0]), static_cast<float>(cz + p[2]), colour[0], colour[1], colour[2], 255});
             }
         }
         off += size_t(ni) * 2;
+    }
+    uint16_t points = 0;
+    if (!u16(points) || off + size_t(points) * 20 > d.size()) return true;
+    tile.outline.reserve(size_t(points) * 2);
+    for (size_t i = 0; i + 1 < points; i += 2) {
+        float a[5], b[5];
+        memcpy(a, d.data() + off + i * 20, 20);
+        memcpy(b, d.data() + off + (i + 1) * 20, 20);
+        if (!std::isfinite(a[0]) || !std::isfinite(a[2]) || !std::isfinite(b[0]) || !std::isfinite(b[2])) continue;
+        if (std::fabs(a[0]) > 1e5f || std::fabs(a[2]) > 1e5f || std::fabs(b[0]) > 1e5f || std::fabs(b[2]) > 1e5f) continue;
+        tile.outline.insert(tile.outline.end(), {static_cast<float>(cx + a[0]), static_cast<float>(cz + a[2]), static_cast<float>(cx + b[0]), static_cast<float>(cz + b[2])});
     }
     return true;
 }
@@ -308,6 +321,8 @@ enum : GLenum {
 };
 
 constexpr int kMaxMarks = 4;
+constexpr int kMaxGoals = 7;
+constexpr int kRingSlots = kMaxMarks + kMaxGoals;
 
 struct Mark {
     double x = 0, z = 0;
@@ -324,6 +339,9 @@ struct Line {
     std::vector<float> xz, half;
     double tx = 0, tz = 0;
     uint8_t r = 255, g = 255, b = 255;
+    bool loose = false;
+    bool plain = false;
+    bool own = false;
 };
 
 constexpr double kRouteWidth = 7.0;
@@ -344,6 +362,8 @@ inline bool map_view_ok(const double* m, int width, int height)
 struct View {
     Mark marks[kMaxMarks];
     int mark_count = 0;
+    Mark goals[kMaxGoals];
+    int goal_count = 0;
     const std::vector<Line>* lines = nullptr;
     const std::vector<Blip>* blips = nullptr;
     double x = 0, z = 0;
@@ -376,13 +396,13 @@ public:
     {
         double sx = width * 0.5, sy = height * 0.5;
         for (const Line& line : lines) {
-            bool wanted = false;
+            bool wanted = line.loose || line.own;
             for (int i = 0; i < mark_count; ++i) wanted = wanted || (std::fabs(marks[i].x - line.tx) < 1.0 && std::fabs(marks[i].z - line.tz) < 1.0);
             size_t n = line.xz.size() / 2;
             if (!wanted || n < 2) continue;
             size_t first = 0;
             double best = 1e30;
-            for (size_t i = 0; i < n && i < 60; ++i) {
+            for (size_t i = 0; !line.loose && i < n && i < 60; ++i) {
                 double d = std::hypot(line.xz[i * 2] - px, line.xz[i * 2 + 1] - pz);
                 if (d < best) best = d, first = i;
             }
@@ -397,7 +417,7 @@ public:
         }
     }
 
-    void overlay(int width, int height, std::vector<Vertex>& shapes)
+    void overlay(int width, int height, std::vector<Vertex>& shapes, bool in_place = false)
     {
         if (failed_ || shapes.empty() || width < 64 || height < 64) return;
         if (ready_ && !alive()) forget();
@@ -421,14 +441,112 @@ public:
         glDisable(GL_BLEND);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_FALSE);
-        gl_.BindFramebuffer(kFramebuffer, 0);
-        glViewport(0, 0, width, height);
+        if (!in_place) {
+            gl_.BindFramebuffer(kFramebuffer, 0);
+            glViewport(0, 0, width, height);
+        }
         gl_.UseProgram(map_prog_);
         gl_.Uniform4f(u_scale_, 1.0f, 1.0f, 1.0f, flip_);
         gl_.BindVertexArray(dyn_vao_);
         gl_.BindBuffer(kArrayBuffer, dyn_vbo_);
         gl_.BufferData(kArrayBuffer, static_cast<GLsizeiptr>(shapes.size() * sizeof(Vertex)), shapes.data(), kStreamDraw);
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(shapes.size()));
+        restore(saved);
+    }
+
+    void sway(int width, int height, double strength, double seconds)
+    {
+        if (failed_ || sway_failed_ || width < 64 || height < 64) return;
+        if (ready_ && !alive()) forget();
+        if (!ready_ && !init()) {
+            failed_ = true;
+            return;
+        }
+        Saved saved;
+        save(saved);
+        if (!sway_prog_) {
+            sway_prog_ = link(
+                "#version 330 core\n"
+                "void main(){ vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0); gl_Position = vec4(p, 0.0, 1.0); }\n",
+                "#version 330 core\n"
+                "uniform sampler2D u_screen;\n"
+                "uniform vec4 u_sway;\n"
+                "out vec4 o;\n"
+                "vec3 at(vec2 p){ return texture(u_screen, clamp(p, vec2(0.001), vec2(0.999))).rgb; }\n"
+                "void main(){\n"
+                "  float s = u_sway.z, t = u_sway.w;\n"
+                "  vec2 uv = gl_FragCoord.xy / u_sway.xy;\n"
+                "  vec2 c = uv - 0.5;\n"
+                "  float wide = u_sway.x / u_sway.y, roll = sin(t * 0.55) * 0.05 * s;\n"
+                "  c.x *= wide;\n"
+                "  c = mat2(cos(roll), sin(roll), -sin(roll), cos(roll)) * c;\n"
+                "  c.x /= wide;\n"
+                "  c *= 1.0 - s * (0.09 + 0.02 * sin(t * 0.9));\n"
+                "  c += vec2(sin(t * 0.8) * 0.014, sin(t * 0.63 + 1.0) * 0.010) * s;\n"
+                "  c += vec2(sin(uv.y * 7.0 + t * 1.3), cos(uv.x * 6.0 + t * 1.1)) * 0.007 * s;\n"
+                "  vec2 p = c + 0.5;\n"
+                "  vec2 two = vec2(cos(t * 0.7), 0.35 * sin(t * 0.9)) * 0.016 * s;\n"
+                "  vec2 soft = vec2(0.0022 / wide, 0.0022) * s;\n"
+                "  vec3 seen = vec3(0.0);\n"
+                "  for (int i = 0; i < 4; ++i) {\n"
+                "    vec2 near_by = soft * vec2((i & 1) == 0 ? -1.0 : 1.0, (i & 2) == 0 ? -1.0 : 1.0);\n"
+                "    seen += at(p + two + near_by) * 0.14 + at(p - two + near_by) * 0.11;\n"
+                "  }\n"
+                "  seen *= 1.0 - 0.9 * s * dot(uv - 0.5, uv - 0.5);\n"
+                "  o = vec4(mix(at(p), seen, min(1.0, s * 3.0)), 1.0);\n"
+                "}\n");
+            glGenTextures(1, &sway_tex_);
+            if (sway_prog_) {
+                u_sway_ = gl_.GetUniformLocation(sway_prog_, "u_sway");
+                gl_.UseProgram(sway_prog_);
+                gl_.Uniform1i(gl_.GetUniformLocation(sway_prog_, "u_screen"), 0);
+            }
+        }
+        if (!sway_prog_ || !sway_tex_) {
+            sway_failed_ = true;
+            restore(saved);
+            return;
+        }
+        for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
+        gl_.BindFramebuffer(kFramebuffer, 0);
+        gl_.ActiveTexture(kTexture0);
+        gl_.BindSampler(0, 0);
+        glBindTexture(GL_TEXTURE_2D, sway_tex_);
+        if (width != sway_w_ || height != sway_h_) {
+            GLint unpack = 0;
+            glGetIntegerv(kPixelUnpackBufferBinding, &unpack);
+            if (unpack) gl_.BindBuffer(kPixelUnpackBuffer, 0);
+            glTexImage2D(GL_TEXTURE_2D, 0, kRgba8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+            if (unpack) gl_.BindBuffer(kPixelUnpackBuffer, static_cast<GLuint>(unpack));
+            sway_w_ = width;
+            sway_h_ = height;
+        }
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        if (glGetError() != GL_NO_ERROR) {
+            sway_failed_ = true;
+            say("the screen could not be read, so beer does not change it");
+            restore(saved);
+            return;
+        }
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(kFramebufferSrgb);
+        glDisable(kRasterizerDiscard);
+        glDisable(kSampleAlphaToCoverage);
+        glDisable(GL_BLEND);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_FALSE);
+        glViewport(0, 0, width, height);
+        gl_.UseProgram(sway_prog_);
+        gl_.Uniform4f(u_sway_, static_cast<float>(width), static_cast<float>(height), static_cast<float>(std::clamp(strength, 0.0, 1.0)), static_cast<float>(seconds));
+        gl_.BindVertexArray(dyn_vao_);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
         restore(saved);
     }
 
@@ -505,7 +623,7 @@ public:
                         wanted = true;
                         routed[i] = line.xz.size() >= 4;
                     }
-                    if (wanted) trail(shapes, line, view.x, view.z, c, s, px_per_m, half);
+                    if (wanted || ((line.loose || line.own) && !line.plain)) trail(shapes, line, view.x, view.z, c, s, px_per_m, half);
                 }
             if (view.blips)
                 for (const Blip& blip : *view.blips) {
@@ -522,6 +640,19 @@ public:
                 if (dist > 1e-6) {
                     mark_dir[i][0] = static_cast<float>(vx / dist);
                     mark_dir[i][1] = static_cast<float>(vy / dist);
+                }
+                if (dist * px_per_m < half * 0.9) dot(shapes, vx * px_per_m, vy * px_per_m, half * 0.055, m.r, m.g, m.b, 24, 24, 22);
+            }
+            float goal_dir[kMaxGoals][2] = {};
+            int goals = std::clamp(view.goal_count, 0, kMaxGoals);
+            for (int i = 0; i < goals; ++i) {
+                const Mark& m = view.goals[i];
+                double dx = m.x - view.x, dz = m.z - view.z;
+                double vx = dx * c - dz * s, vy = dx * s + dz * c;
+                double dist = std::hypot(vx, vy);
+                if (dist > 1e-6) {
+                    goal_dir[i][0] = static_cast<float>(vx / dist);
+                    goal_dir[i][1] = static_cast<float>(vy / dist);
                 }
                 if (dist * px_per_m < half * 0.9) dot(shapes, vx * px_per_m, vy * px_per_m, half * 0.055, m.r, m.g, m.b, 24, 24, 22);
             }
@@ -543,10 +674,14 @@ public:
             gl_.Uniform1i(u_map_, 0);
             gl_.Uniform4f(u_place_, static_cast<float>(cx), static_cast<float>(cy), static_cast<float>(width), static_cast<float>(height));
             gl_.Uniform4f(u_size_, static_cast<float>(radius), static_cast<float>(border), flip_, static_cast<float>(std::clamp(view.opacity, 0.0, 1.0)));
-            for (int i = 0; i < kMaxMarks; ++i) {
-                bool on = i < marks && !routed[i] && (mark_dir[i][0] != 0 || mark_dir[i][1] != 0);
-                gl_.Uniform4f(u_mark_[i], mark_dir[i][0], mark_dir[i][1], 0.968f, on ? 1.0f : 0.0f);
-                if (on) gl_.Uniform4f(u_tint_[i], view.marks[i].r / 255.0f, view.marks[i].g / 255.0f, view.marks[i].b / 255.0f, 1.0f);
+            for (int i = 0; i < kRingSlots; ++i) {
+                int goal = i - kMaxMarks;
+                const float* dir = goal < 0 ? mark_dir[i] : goal_dir[goal];
+                bool on = (goal < 0 ? i < marks && !routed[i] : goal < goals) && (dir[0] != 0 || dir[1] != 0);
+                gl_.Uniform4f(u_mark_[i], dir[0], dir[1], 0.968f, on ? 1.0f : 0.0f);
+                if (!on) continue;
+                const Mark& m = goal < 0 ? view.marks[i] : view.goals[goal];
+                gl_.Uniform4f(u_tint_[i], m.r / 255.0f, m.g / 255.0f, m.b / 255.0f, 1.0f);
             }
             float q = static_cast<float>(radius + 2.0);
             Vertex quad[6] = {{-q, -q, 0, 0, 0, 0}, {q, -q, 0, 0, 0, 0}, {q, q, 0, 0, 0, 0}, {-q, -q, 0, 0, 0, 0}, {q, q, 0, 0, 0, 0}, {-q, q, 0, 0, 0, 0}};
@@ -589,6 +724,8 @@ private:
         dirty_ = true;
         map_count_ = 0;
         tex_size_ = 0;
+        sway_prog_ = sway_tex_ = 0;
+        sway_w_ = sway_h_ = 0;
         map_prog_ = disc_prog_ = map_vao_ = map_vbo_ = dyn_vao_ = dyn_vbo_ = fbo_ = tex_ = 0;
     }
 
@@ -752,8 +889,8 @@ private:
             "in vec2 v_px;\n"
             "uniform vec4 u_size;\n"
             "uniform sampler2D u_map;\n"
-            "uniform vec4 u_mark[4];\n"
-            "uniform vec4 u_tint[4];\n"
+            "uniform vec4 u_mark[11];\n"
+            "uniform vec4 u_tint[11];\n"
             "out vec4 o_col;\n"
             "void main() {\n"
             "    float r = length(v_px);\n"
@@ -768,7 +905,7 @@ private:
             "    vec3 col = mix(rim, map, inside);\n"
             "    float band = clamp(r - inner_r + u_size.y * 1.6 + 0.5, 0.0, 1.0);\n"
             "    vec2 n = v_px / max(r, 0.001);\n"
-            "    for (int i = 0; i < 4; ++i) {\n"
+            "    for (int i = 0; i < 11; ++i) {\n"
             "        float along = dot(n, u_mark[i].xy);\n"
             "        float edge = clamp((along - u_mark[i].z) * r * 4.0 + 0.5, 0.0, 1.0);\n"
             "        col = mix(col, u_tint[i].rgb, band * edge * u_mark[i].w);\n"
@@ -785,7 +922,7 @@ private:
             u_place_ = gl_.GetUniformLocation(disc_prog_, "u_place");
             u_size_ = gl_.GetUniformLocation(disc_prog_, "u_size");
             u_map_ = gl_.GetUniformLocation(disc_prog_, "u_map");
-            for (int i = 0; i < kMaxMarks; ++i) {
+            for (int i = 0; i < kRingSlots; ++i) {
                 char name[16];
                 snprintf(name, sizeof(name), "u_mark[%d]", i);
                 u_mark_[i] = gl_.GetUniformLocation(disc_prog_, name);
@@ -875,7 +1012,7 @@ private:
         if (n < 2) return;
         size_t first = 0;
         double best = 1e30;
-        for (size_t i = 0; i < n && i < 60; ++i) {
+        for (size_t i = 0; !line.loose && i < n && i < 60; ++i) {
             double d = std::hypot(line.xz[i * 2] - x, line.xz[i * 2 + 1] - z);
             if (d < best) best = d, first = i;
         }
@@ -924,8 +1061,12 @@ private:
     size_t map_count_ = 0;
     GLuint map_prog_ = 0, disc_prog_ = 0, map_vao_ = 0, map_vbo_ = 0, dyn_vao_ = 0, dyn_vbo_ = 0, fbo_ = 0, tex_ = 0;
     GLint u_world_ = -1, u_scale_ = -1, u_place_ = -1, u_size_ = -1, u_map_ = -1;
-    GLint u_mark_[kMaxMarks] = {-1, -1, -1, -1}, u_tint_[kMaxMarks] = {-1, -1, -1, -1};
+    GLint u_mark_[kRingSlots] = {}, u_tint_[kRingSlots] = {};
     int tex_size_ = 0;
+    GLuint sway_prog_ = 0, sway_tex_ = 0;
+    GLint u_sway_ = -1;
+    int sway_w_ = 0, sway_h_ = 0;
+    bool sway_failed_ = false;
     float flip_ = 1.0f;
 };
 
