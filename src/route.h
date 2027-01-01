@@ -94,6 +94,10 @@ constexpr double kBoreStep = 8.0;
 constexpr double kBoreHalf = 3.0;
 constexpr double kTwinHalf = 4.0;
 constexpr double kMouthClear = 12.0;
+constexpr size_t kUnderLeast = 4;
+constexpr double kUnderOff = 11.0;
+constexpr int kUnderHole = 6;
+constexpr size_t kUnderOut = 4;
 constexpr double kWideNear = 8.6;
 constexpr double kTwinNear = 24.0;
 constexpr double kTwinFar = 36.0;
@@ -959,6 +963,55 @@ public:
         return false;
     }
 
+    void straighten(const std::vector<int>& nodes, std::vector<double>& x, std::vector<double>& z, std::vector<double>& wide, std::vector<uint8_t>& straight) const
+    {
+        size_t n = nodes.size();
+        auto stacked = [&](size_t i) { return count_[static_cast<size_t>(nodes[i])] > 1 && !one_way_[static_cast<size_t>(nodes[i])]; };
+        for (size_t i = 1; i + 1 < n;) {
+            if (!stacked(i)) {
+                ++i;
+                continue;
+            }
+            size_t end = i;
+            while (end < n && stacked(end)) ++end;
+            size_t from = i;
+            i = end;
+            if (end >= n || end - from < kUnderLeast) continue;
+            auto plain = [&](size_t k) { return count_[static_cast<size_t>(nodes[k])] == 1; };
+            size_t begin = from, stop = end;
+            for (size_t out = kUnderOut + 1; out-- > 0;) {
+                size_t a = begin - 1, b = stop;
+                for (size_t k = 0; k < out && a > 0 && plain(a) && plain(a - 1); ++k) --a;
+                for (size_t k = 0; k < out && b + 1 < n && plain(b) && plain(b + 1); ++k) ++b;
+                from = a + 1, end = b;
+                double most = 0;
+                double dx = x[b] - x[a], dz = z[b] - z[a], d = std::hypot(dx, dz);
+                bool good = d > 1.0;
+                for (size_t k = from; good && k < end; ++k) most = std::max(most, std::fabs((x[k] - x[a]) * dz - (z[k] - z[a]) * dx) / d);
+                good = good && most <= kUnderOff;
+                int hole = 0, holes = 0;
+                for (double t = 0; good && t <= d; t += 1.0) {
+                    hole = road_at(x[a] + dx * t / d, z[a] + dz * t / d) ? 0 : hole + 1;
+                    holes += hole > 0 ? 1 : 0;
+                    good = hole <= kUnderHole;
+                }
+                good = good && holes * 4.0 <= d;
+                if (!good) continue;
+                std::vector<double> near_by;
+                for (size_t k = a >= 9 ? a - 9 : 0; k <= a; ++k) near_by.push_back(wide[k]);
+                for (size_t k = b; k < std::min(n, b + 10); ++k) near_by.push_back(wide[k]);
+                std::nth_element(near_by.begin(), near_by.begin() + static_cast<std::ptrdiff_t>(near_by.size() / 2), near_by.end());
+                for (size_t k = from; k < end; ++k) {
+                    double t = double(k - a) / double(b - a);
+                    x[k] = x[a] + dx * t, z[k] = z[a] + dz * t;
+                    wide[k] = near_by[near_by.size() / 2];
+                    straight[k] = 1;
+                }
+                break;
+            }
+        }
+    }
+
     void trace(const std::vector<int>& nodes, std::vector<float>& xz, std::vector<float>& half)
     {
         size_t n = nodes.size();
@@ -1106,9 +1159,11 @@ public:
             else if (n > 4) soften(x, z);
         }
         }
+        std::vector<uint8_t> straight(n, 0);
+        straighten(nodes, x, z, wide, straight);
         bool pulled = false;
         for (size_t i = 0; i < n; ++i) {
-            if (!mask_[static_cast<size_t>(nodes[i])] || road_at(x[i], z[i])) continue;
+            if (straight[i] || !mask_[static_cast<size_t>(nodes[i])] || road_at(x[i], z[i])) continue;
             double least = 1e30, bx = 0, bz = 0;
             for (double dz = -kPullBack; dz <= kPullBack; dz += kFine)
                 for (double dx = -kPullBack; dx <= kPullBack; dx += kFine) {

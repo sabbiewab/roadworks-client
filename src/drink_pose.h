@@ -11,6 +11,8 @@ constexpr double kStandTip = 8.0 * kDegree, kDrinkTip = 60.0 * kDegree, kLean = 
 constexpr double kHeadBack = 18.0 * kDegree, kLowest = -10.0 * kDegree, kFollow = 0.85, kHeadDown = -32.0 * kDegree, kHeadUp = 44.0 * kDegree;
 constexpr double kArc = 0.05, kLifted = 0.7, kTipping = 0.45, kElbow = 38.0 * kDegree, kElbowFar = 0.6;
 constexpr double kLidAcross = -0.064, kLidSide = -0.047, kLidSideWoman = -0.052, kLidTop = -0.1005, kLidRound = 0.0278;
+constexpr double kEyeTip = 62.0 * kDegree, kEyeStand[3] = {0.05, -0.10, 0.05}, kEyeDrink[3] = {0.05, -0.07, 0.025}, kEyeRest[3] = {0.06, -0.10, 0.04};
+constexpr double kEyeDip = 0.03, kEyeUp = 10.0 * kDegree, kEyeUpMost = 40.0 * kDegree, kStretch = 0.95, kArmMan = 0.459, kArmLady = 0.4245;
 constexpr double kWoman = 0.144;
 constexpr double kLiftMs = 520.0, kLowerMs = 420.0, kHoldMs = 1450.0, kOpenMs = 560.0;
 
@@ -140,7 +142,14 @@ inline bool face_from(const float* aim, const double* chest, const float* head, 
     return std::fabs(dot(out->row[1], out->row[2])) < 0.02 && std::fabs(dot(out->row[0], out->row[1])) < 0.02;
 }
 
-inline bool pose(double amount, const float* aim, const double* chest, const float* shoulder, const Turn& ahead, const float* rest, const float* turn, bool smg, Pose* out)
+inline bool rest_by_eye(const float* aim, float* rest)
+{
+    double looking = std::asin(std::clamp(static_cast<double>(aim[7]), -1.0, 1.0)), share = ease((looking - kEyeUp) / (kEyeUpMost - kEyeUp));
+    for (int i = 0; i < 3; ++i) rest[i] += static_cast<float>(kEyeRest[i] * share);
+    return share > 0.0;
+}
+
+inline bool pose(double amount, const float* aim, const double* chest, const float* shoulder, const Turn& ahead, const float* rest, const float* turn, bool smg, Pose* out, const double* eye = nullptr)
 {
     bool woman = std::fabs(shoulder[0]) < kWoman;
     const Body& body = woman ? kLady : kMan;
@@ -160,12 +169,32 @@ inline bool pose(double amount, const float* aim, const double* chest, const flo
     double level = std::max(0.0, kLowest - looking) * kFollow, back = kHeadBack * std::clamp((60.0 * kDegree - looking) / (40.0 * kDegree), 0.0, 1.0);
     Turn face = both(back_by(level), ahead);
     Vec lip = mix(head, 1.0, through({{body.lip[0], body.lip[1], body.lip[2]}}, both(back_by(level + back * tip), ahead)), 1.0);
-    Turn held = can_held(kStandTip + (kDrinkTip - kStandTip) * tip);
+    if (eye) {
+        Vec from{};
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                double joint = chest[12 + j];
+                for (int k = 0; k < 3; ++k) joint += chest[k * 4 + j] * shoulder[k];
+                from[i] += aim[i * 3 + j] * (eye[j] - joint);
+            }
+            from[i] += kEyeStand[i] + (kEyeDrink[i] - kEyeStand[i]) * tip;
+        }
+        if (!(dot(from, from) < 0.5)) return false;
+        face = back_by(0.0);
+        lip = from;
+        level = back = 0.0;
+    }
+    Turn held = can_held(kStandTip + ((eye ? kEyeTip : kDrinkTip) - kStandTip) * tip);
     Vec there = through(wrist_for(held, against(lip, face), woman && !smg ? kLidSideWoman : kLidSide), face);
     double first[3] = {turn[0], turn[1], turn[2]}, angles[3];
     to_angles(between(from_angles(first), both(held, face), lift), angles);
     Vec hand{};
     for (int i = 0; i < 3; ++i) hand[i] = rest[i] + (there[i] - rest[i]) * lift + (i == 2 ? kArc * 4.0 * lift * (1.0 - lift) : 0.0);
+    if (eye) {
+        hand[1] -= kEyeDip * 4.0 * lift * (1.0 - lift);
+        double far_out = std::sqrt(dot(hand, hand)), most = kStretch * (woman ? kArmLady : kArmMan);
+        if (far_out > most) hand = mix(hand, most / far_out, hand, 0.0);
+    }
     Vec elbow = through(elbow_way(against(hand, face)), face);
     for (int i = 0; i < 3; ++i) {
         out->hand[i] = static_cast<float>(hand[i]);

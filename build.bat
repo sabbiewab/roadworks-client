@@ -22,7 +22,7 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
 
 :msvc
 set "FLAGS=/nologo /std:c++20 /permissive- /O2 /EHsc /MT /utf-8 /W4 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /Isrc /I%SDK% /Fobuild\ /Fdbuild\"
-set "LIBS=user32.lib kernel32.lib gdi32.lib opengl32.lib winmm.lib"
+set "LIBS=user32.lib kernel32.lib gdi32.lib opengl32.lib"
 cl %FLAGS% /LD src\roadworks_client.cpp /Fe:build\roadworks_client.dll /link /NOLOGO %LIBS% || exit /b 1
 cl %FLAGS% /DROADWORKS_CLIENT_BETA /LD src\roadworks_client.cpp /Fe:build\roadworks_client_beta.dll /link /NOLOGO %LIBS% || exit /b 1
 if /i "%~1"=="test" (

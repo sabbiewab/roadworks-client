@@ -249,6 +249,32 @@ int wmain(int argc, wchar_t** argv)
             check("a route goes through a tunnel the map draws as two thin lines", !before && found && tunnel.bores_linked() == 1 && length(xz) > 465 && length(xz) < 500);
         }
         {
+            std::vector<Tile> stack(1);
+            strip(stack[0], 0, 0, 120, 240, 11);
+            strip(stack[0], -150, 104, 300, 104, 13);
+            strip(stack[0], -150, 120, 300, 120, 13);
+            route::Ground heights;
+            slab(heights, -200, -50, 350, 300, 5, 5, true);
+            slab(heights, -200, 97, 350, 127, 13, 13, true);
+            route::Graph lower;
+            lower.build(stack, heights);
+            double widest = 0, count = 0;
+            for (int way = 0; way < 2; ++way) {
+                found = way ? lower.find(115, 5, 230, 5, 10, xz, half) : lower.find(5, 5, 10, 115, 230, xz, half);
+                double sum = 0, used = 0;
+                for (int pass = 0; pass < 2; ++pass)
+                    for (size_t k = 0; k + 1 < xz.size(); k += 2) {
+                        if (xz[k + 1] < 60.0f || xz[k + 1] > 180.0f) continue;
+                        double off = (xz[k] * 2.0 - xz[k + 1]) / 2.2360680;
+                        if (pass == 0) sum += off, used += 1.0;
+                        else widest = std::max(widest, std::fabs(off - sum / used));
+                    }
+                count += found ? used : 0.0;
+            }
+            printf("  a slanted road under a highway: the line leaves its straight by %.1f m at most\n", widest);
+            check("the line stays straight on a road under a highway", count > 20 && widest < 1.0);
+        }
+        {
             route::Ground flat;
             int past = 0;
             for (int i = 0; i < 12; ++i) {

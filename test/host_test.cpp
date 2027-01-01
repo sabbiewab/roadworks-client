@@ -2080,6 +2080,78 @@ int wmain(int argc, wchar_t** argv)
                 bool elbows = g_solver && elbow && others && me.elbow_kept();
                 bool heads = std::fabs(mine_back - 18.0) < 0.5 && others_back == 0.0 && leaned(me) == 0.0;
                 bool back = me.turned_by() == 0.0 && std::fabs(me.hand()[2] - 0.3f) < 1e-6 && std::fabs(me.hand()[0]) < 1e-6;
+                {
+                    std::vector<uint8_t> lens(0x400, 0);
+                    static const double eye[3] = {0.02, 0.27, 0.06};
+                    static bool right_call = true;
+                    float closest = 0.1f, farthest = 1024.0f;
+                    auto see = +[](void* who, double* out, uint8_t moves, uint8_t smooth) {
+                        right_call = right_call && who && moves == 1 && smooth == 1;
+                        memcpy(out, eye, sizeof(eye));
+                        return out;
+                    };
+                    auto use_eye = reinterpret_cast<int (*)(void*)>(GetProcAddress(dll, "rwc_eye"));
+                    bool known = use_eye && use_eye(reinterpret_cast<void*>(see));
+                    me.body[0x44B4] = 1;
+                    memcpy(&lens[0x26C], &closest, 4);
+                    memcpy(&lens[0x270], &farthest, 4);
+                    auto closeness = [&] { float f; memcpy(&f, &lens[0x26C], 4); return f; };
+                    auto sip_seen_from = [&](double behind, double* rim, float* close) {
+                        double place[3] = {eye[0], eye[1], eye[2] - behind};
+                        memcpy(&lens[0x68], place, sizeof(place));
+                        press(3, 0);
+                        press(3, 1);
+                        ULONGLONG until = GetTickCount64() + 700;
+                        do {
+                            me.game_step();
+                            arm(me.body.data());
+                            hook(state.data(), nullptr, nullptr, nullptr, lens.data());
+                            Sleep(15);
+                        } while (GetTickCount64() < until);
+                        rim_place(me.hand(), turn(), me.kick(), -0.047, rim);
+                        *close = closeness();
+                        press(3, 0);
+                        until = GetTickCount64() + 1900;
+                        do {
+                            me.game_step();
+                            arm(me.body.data());
+                            hook(state.data(), nullptr, nullptr, nullptr, lens.data());
+                            Sleep(15);
+                        } while (GetTickCount64() < until);
+                    };
+                    double first[3], third[3];
+                    float near_first = 0, near_third = 0;
+                    sip_seen_from(0.05, first, &near_first);
+                    float after_first = closeness();
+                    sip_seen_from(3.0, third, &near_third);
+                    double cs = std::cos(0.7), sn = std::sin(0.7), joint[3] = {0.156 * cs - 0.035 * sn, 0.010, -0.156 * sn - 0.035 * cs};
+                    double ahead = first[2] + joint[2] - eye[2], under = first[1] + joint[1] - eye[1], apart = std::hypot(first[0] - third[0], first[1] - third[1], first[2] - third[2]);
+                    bool good = known && right_call && near_first == 0.03f && after_first == 0.1f && near_third == 0.1f && apart > 0.02 && std::fabs(ahead) < 0.08 && under < -0.03 && under > -0.12;
+                    printf("beer in the hand: in first person the can is drunk before the eyes (%.0f mm under, %.0f mm ahead) and the camera sees from %.0f mm, from %.0f mm after it and in third person: %s\n", -under * 1000, ahead * 1000,
+                           near_first * 1000, after_first * 1000, good ? "yes" : "NO");
+                    me.look(1.0);
+                    double up_place[3] = {eye[0], eye[1], eye[2]};
+                    memcpy(&lens[0x68], up_place, sizeof(up_place));
+                    float lowered[2] = {}, close_up[2] = {};
+                    for (int k = 0; k < 2; ++k) {
+                        for (int i = 0; i < 20; ++i) {
+                            me.game_step();
+                            arm(me.body.data());
+                            hook(state.data(), nullptr, nullptr, nullptr, lens.data());
+                            Sleep(15);
+                        }
+                        lowered[k] = me.hand()[1];
+                        close_up[k] = closeness();
+                        up_place[2] -= 3.0;
+                        memcpy(&lens[0x68], up_place, sizeof(up_place));
+                    }
+                    me.look(0);
+                    bool rests = std::fabs(lowered[0] - lowered[1] + 0.10f) < 0.001f && close_up[0] == 0.03f && close_up[1] == 0.1f;
+                    printf("beer in the hand: held still and looking up in first person the can is lower by %.0f mm, not in third person: %s\n", (lowered[1] - lowered[0]) * 1000, rests ? "yes" : "NO");
+                    elbows = elbows && good && rests;
+                    pass();
+                    run(200, nullptr, nullptr);
+                }
                 std::vector<uint8_t> p(14, 0);
                 float v[3] = {static_cast<float>(px + 3.2), 71.0f, static_cast<float>(pz)};
                 p[0] = 1;
@@ -2684,7 +2756,7 @@ int wmain(int argc, wchar_t** argv)
         e.data = &m;
         e.data_size = static_cast<uint32_t>(offsetof(swml_network_message, data)) + 13;
         if (g_waypoints) g_waypoints(&e, nullptr);
-        std::vector<uint8_t> camera(0x100, 0);
+        std::vector<uint8_t> camera(0x400, 0);
         auto look = [&](double heading_deg) {
             double h = heading_deg * 3.14159265358979 / 180.0, s = std::sin(h), c = std::cos(h);
             double lm[16] = {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, -23112.5, 73.4, -18856.5, 1};

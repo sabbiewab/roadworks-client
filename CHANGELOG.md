@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.26
+
+- The route line is straight where a road goes under or over another one.
+- In first person the camera no longer cuts into the beer can while you drink.
+
 ## 0.4.25
 
 - Routes use the highway tunnels.

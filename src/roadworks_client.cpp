@@ -1,3 +1,5 @@
+#pragma comment(lib, "winmm.lib")
+
 #include "drink_pose.h"
 #include "drunk.h"
 #include "icons.h"
@@ -17,9 +19,9 @@
 namespace {
 
 #ifdef ROADWORKS_CLIENT_BETA
-const char kVersion[] = "Roadworks Client Beta 0.4.25";
+const char kVersion[] = "Roadworks Client Beta 0.4.26";
 #else
-const char kVersion[] = "Roadworks Client 0.4.25";
+const char kVersion[] = "Roadworks Client 0.4.26";
 #endif
 
 const swml_api* g_api = nullptr;
@@ -268,6 +270,7 @@ void look(uint8_t* state, bool free);
 
 namespace hold {
 void tick();
+void lens(void* camera);
 bool on_foot();
 void sip_own(bool fresh, bool last);
 void sip_near(const double* place, bool fresh);
@@ -366,6 +369,7 @@ void hook(void* state, void* a, void* b, void* c, void* camera)
 {
     g_original(state, a, b, c, camera);
     if (state) capture(static_cast<const uint8_t*>(state), static_cast<const uint8_t*>(camera));
+    hold::lens(camera);
     if (state) tipsy::look(static_cast<uint8_t*>(state), static_cast<const uint8_t*>(state)[kMapClosed] != 0 && !(g_photo && static_cast<const uint8_t*>(state)[g_photo] == 1));
     hold::tick();
     item_names::tick();
@@ -1774,12 +1778,17 @@ const char kFigureCode[] = "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 9
 constexpr size_t kRow = 200, kMost = 0x40, kSide = 0x54, kHandAt = 0x58, kTurnAt = 0x64, kLeftAt = 0x94, kFlags = 0xC4;
 constexpr size_t kBag = 0x258, kPicked = 0x240, kEmpty = 0x248, kFirst = 0x24C, kStride = 0x1C;
 constexpr size_t kSeat = 0x2100, kHoldOn = 0x2168, kLocal = 0x2438, kKick = 0x44D0, kHand = 0x4514, kAim = 0x4520, kArm = 0x45A8, kChest = 0x4728, kPlace = 0x47A8, kPole = 0x47C0, kSideNow = 0x4510, kRaise = 0x4568, kBothNow = 0x4598;
+const char kEyeCode[] = "40 55 53 57 48 8D AC 24 20 FE FF FF 48 81 EC E0 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 C0 01 00 00 48 8B FA 48 8B D9 45 84 C0 0F 84";
+constexpr size_t kSpot = 0x68, kEyeMoves = 0x44B4, kLens = 0x68, kClosest = 0x26C, kFarthest = 0x270;
+constexpr float kCloser = 0.03f;
+constexpr double kOwnEyes = 1.0, kLensMs = 300.0, kEyesMs = 150.0;
 constexpr uint32_t kBothHands = 4;
 constexpr int32_t kSmgMost = 40;
 constexpr double kNear = 2.0, kGoneMs = 2000.0, kLateMs = 700.0, kSettledMs = 600.0;
 
 using PoseFn = uintptr_t (*)(void*);
 using SolveFn = uintptr_t (*)(void*, void*);
+using EyeFn = double* (*)(void*, double*, uint8_t, uint8_t);
 using SpineFn = uintptr_t (*)(void*, float*, float*, float*, uint8_t);
 using Word = uint64_t;
 using FigureFn = uintptr_t (*)(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
@@ -1813,10 +1822,12 @@ struct Holder {
     double left_ms = 0, gone_ms = 0;
     bool last = false, kept = false;
     drink::Motion motion;
+    double spot[3] = {}, spot_ms = 0;
 };
 
 PoseFn g_pose = nullptr;
 SolveFn g_solve = nullptr;
+EyeFn g_eye = nullptr;
 SpineFn g_spine = nullptr;
 FigureFn g_figure = nullptr;
 const uint8_t* g_drawn = nullptr;
@@ -1838,6 +1849,10 @@ std::atomic<ULONGLONG> g_walks_ms{0};
 bool g_strange = false;
 SRWLOCK g_hold_lock = SRWLOCK_INIT;
 Holder g_holders[24];
+double g_lens[3] = {}, g_lens_ms = 0, g_eyes_ms = 0;
+void* g_closer = nullptr;
+float g_closest = 0;
+std::atomic<bool> g_eyed{false};
 
 double clock_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -1866,6 +1881,50 @@ void keep_raised(uint8_t* who)
     memcpy(who + kRaise + 0x14, &one, 4);
     memcpy(who + kRaise + 0x20, &one, 4);
     memcpy(who + kRaise + 0x24, &none, 4);
+}
+
+void lens(void* camera)
+{
+    if (!camera || !g_eye) return;
+    uint8_t* at = static_cast<uint8_t*>(camera);
+    double now = clock_ms(), place[3];
+    float closest = get<float>(at + kClosest), farthest = get<float>(at + kFarthest);
+    memcpy(place, at + kLens, sizeof(place));
+    Lock lock(g_hold_lock);
+    if (g_closer && g_closer != camera) g_closer = nullptr;
+    bool fine = std::isfinite(place[0]) && std::isfinite(place[1]) && std::isfinite(place[2]) && farthest > 100.0f && farthest < 1.0e7f;
+    fine = fine && (g_closer ? closest == kCloser : closest > 0.05f && closest < 0.5f);
+    g_lens_ms = fine ? now : 0.0;
+    if (fine) memcpy(g_lens, place, sizeof(g_lens));
+    bool wanted = fine && now - g_eyes_ms < kEyesMs;
+    if (wanted && !g_closer) {
+        g_closer = camera;
+        g_closest = closest;
+        memcpy(at + kClosest, &kCloser, sizeof(kCloser));
+    } else if (!wanted && g_closer) {
+        if (closest == kCloser) memcpy(at + kClosest, &g_closest, sizeof(g_closest));
+        g_closer = nullptr;
+    }
+}
+
+bool own_eyes(uint8_t* who, double now, double* eye)
+{
+    if (!g_eye || who[kLocal] == 0 || g_lens_ms <= 0.0 || now - g_lens_ms > kLensMs) return false;
+    g_eye(who, eye, who[kEyeMoves] != 0, 1);
+    double away = 0;
+    for (int i = 0; i < 3; ++i) away += (eye[i] - g_lens[i]) * (eye[i] - g_lens[i]);
+    return away < kOwnEyes * kOwnEyes;
+}
+
+void follow(Holder* mine, const uint8_t* who, double now, double* step)
+{
+    double spot[3];
+    memcpy(spot, who + kSpot, sizeof(spot));
+    bool known = mine->spot_ms > 0.0 && now - mine->spot_ms < 200.0;
+    for (int i = 0; i < 3; ++i) known = known && std::isfinite(spot[i]) && std::fabs(spot[i] - mine->spot[i]) < 2.0;
+    for (int i = 0; i < 3; ++i) step[i] = known ? spot[i] - mine->spot[i] : 0.0;
+    memcpy(mine->spot, spot, sizeof(spot));
+    mine->spot_ms = now;
 }
 
 void place_hand(uint8_t* who)
@@ -1928,14 +1987,23 @@ void place_hand(uint8_t* who)
         who[kBothNow] = 0;
         keep_raised(who);
     }
+    float aim[9], shoulder[3];
+    double chest[16], eye[3], step[3];
+    memcpy(aim, who + kAim, sizeof(aim));
+    follow(mine, who, now, step);
+    bool eyes = own_eyes(who, now, eye);
+    for (int i = 0; eyes && i < 3; ++i) eye[i] -= step[i];
     if (amount <= 0.0) {
         if (mine->moved) memset(who + kKick, 0, 12);
         mine->moved = false;
+        float held[3];
+        memcpy(held, (beer::is(kBeerSmg) ? g_smg_row : g_row) + kHandAt, sizeof(held));
+        if (eyes && drink::rest_by_eye(aim, held)) {
+            memcpy(who + kHand, held, sizeof(held));
+            g_eyes_ms = now;
+        }
         return;
     }
-    float aim[9], shoulder[3];
-    double chest[16];
-    memcpy(aim, who + kAim, sizeof(aim));
     memcpy(shoulder, who + kArm + 48, sizeof(shoulder));
     memcpy(chest, who + kChest, sizeof(chest));
     bool smg = beer::is(kBeerSmg);
@@ -1946,7 +2014,11 @@ void place_hand(uint8_t* who)
     drink::Pose p{};
     drink::Turn face;
     if (now - mine->head_seen > 300.0 || !drink::face_from(aim, chest, mine->head, &face)) face = drink::face_from(aim);
-    if (!drink::pose(amount, aim, chest, shoulder, face, rest, turn, smg, &p)) return;
+    float before[3] = {rest[0], rest[1], rest[2]};
+    if (eyes) drink::rest_by_eye(aim, before);
+    eyes = eyes && drink::pose(amount, aim, chest, shoulder, face, before, turn, smg, &p, eye);
+    if (!eyes && !drink::pose(amount, aim, chest, shoulder, face, rest, turn, smg, &p)) return;
+    if (eyes) g_eyes_ms = now, g_eyed.store(true, std::memory_order_relaxed);
     memcpy(who + kHand, p.hand, sizeof(p.hand));
     memcpy(who + kKick, p.kick, sizeof(p.kick));
     mine->moved = true;
@@ -2170,6 +2242,11 @@ void tick()
         if (!said) slog("beer: a can is lifted to the mouth");
         said = true;
     }
+    if (g_eyed.exchange(false, std::memory_order_relaxed)) {
+        static bool said = false;
+        if (!said) slog("beer: drunk in first person, with the can before the eyes");
+        said = true;
+    }
     grip(item == kBeerFlare);
     bool smg = item == kBeerSmg;
     count(smg);
@@ -2236,6 +2313,8 @@ void setup(const uint8_t* begin, const uint8_t* end)
     const uint8_t* solve = call.size() == 1 && find_all(pose, pose + 0x1000, kPoleCode).size() == 1 ? target(call[0], 7) : nullptr;
     if (!solve || solve < begin || solve >= end || !g_api->hook(g_mod, const_cast<uint8_t*>(solve), reinterpret_cast<void*>(&solve_hook), reinterpret_cast<void**>(&g_solve), "arm solver") || !g_solve)
         slog("beer: the way the game bends the elbow wasn't found, so the elbow stays as the game has it");
+    g_eye = reinterpret_cast<EyeFn>(const_cast<uint8_t*>(find_once(begin, end, kEyeCode)));
+    if (!g_eye) slog("beer: the place of the eyes wasn't found, so the can goes to the mouth in first person too");
     const uint8_t *spine = find_once(begin, end, kSpineCode), *drawn = find_once(begin, end, kDrawnCode);
     if (!spine || !drawn || target(drawn, 33) != spine || !g_api->hook(g_mod, const_cast<uint8_t*>(spine), reinterpret_cast<void*>(&spine_hook), reinterpret_cast<void**>(&g_spine), "head turn") || !g_spine)
         slog("beer: the way the game turns the head wasn't found, so the head doesn't lean back while drinking");
@@ -3631,6 +3710,13 @@ extern "C" __declspec(dllexport) int rwc_sips(int set)
 }
 
 extern "C" __declspec(dllexport) void rwc_on_roadworks(int on) { g_core_forced.store(on); }
+
+extern "C" __declspec(dllexport) int rwc_eye(void* eye)
+{
+    int known = hold::g_eye != nullptr;
+    hold::g_eye = reinterpret_cast<hold::EyeFn>(eye);
+    return known;
+}
 
 extern "C" __declspec(dllexport) int rwc_knife(void* blood, int what)
 {
