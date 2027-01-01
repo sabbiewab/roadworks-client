@@ -12,9 +12,9 @@
 namespace {
 
 #ifdef ROADWORKS_CLIENT_BETA
-const char kVersion[] = "Roadworks Client Beta 0.4.9";
+const char kVersion[] = "Roadworks Client Beta 0.4.10";
 #else
-const char kVersion[] = "Roadworks Client 0.4.9";
+const char kVersion[] = "Roadworks Client 0.4.10";
 #endif
 
 const swml_api* g_api = nullptr;
@@ -747,20 +747,31 @@ struct Text {
     uint32_t room;
 };
 
+struct Copy {
+    char* data;
+    uint32_t size;
+    uint32_t room;
+};
+
 struct Swap {
     const char* from;
     const char* to;
+    const char* older;
     const uint8_t* key = nullptr;
     Text* text = nullptr;
+    uint32_t id = 0;
     std::string kept;
     bool swapped = false;
+    Copy* copy = nullptr;
+    std::string copy_kept;
+    bool copy_swapped = false;
 };
 
 Swap g_swaps[] = {
-    {"C-4 Explosive", "Traffic Cone"},
-    {"Dog Whistle", "Knife"},
-    {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife"},
-    {"Uranium Ingot", "Wheat"},
+    {"C-4 Explosive", "Traffic Cone", "C4 Explosive"},
+    {"Dog Whistle", "Knife", nullptr},
+    {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife", nullptr},
+    {"Uranium Ingot", "Wheat", nullptr},
 };
 bool g_ready = false;
 ULONGLONG g_tick_ms = 0;
@@ -821,6 +832,7 @@ void setup()
             const uint8_t* table = table_of(at + call);
             if (!table || table < game_rtti::g_data_b || table + (static_cast<size_t>(id) + 1) * sizeof(Text) > game_rtti::g_data_e) continue;
             s.text = reinterpret_cast<Text*>(const_cast<uint8_t*>(table) + static_cast<size_t>(id) * sizeof(Text));
+            s.id = id;
             ++found;
         }
     }
@@ -828,6 +840,34 @@ void setup()
     int all = static_cast<int>(sizeof(g_swaps) / sizeof(g_swaps[0]));
     if (found == all) slog("names: the game's texts for the knife, wheat and the traffic cone are found");
     else slog("names: %d of the game's %d texts for the knife, wheat and the traffic cone are found, the others stay as they are", found, all);
+    int copies = 0;
+    static const uint8_t kName[] = {0x48, 0x8B, 0xD8, 0x8B, 0x50, 0x0C, 0x48, 0x8D, 0x0D};
+    static const uint8_t kHint[] = {0x90, 0x48, 0x8B, 0xD0, 0x48, 0x8D, 0x0D};
+    for (const uint8_t* at = b; found && at + 40 < e; ++at) {
+        at = static_cast<const uint8_t*>(memchr(at, 0xBA, static_cast<size_t>(e - 40 - at)));
+        if (!at) break;
+        if (at[5] != 0x48 || at[6] != 0x8D) continue;
+        uint32_t id = 0;
+        memcpy(&id, at + 1, 4);
+        for (Swap& s : g_swaps) {
+            if (!s.text || s.copy || s.id != id) continue;
+            for (const uint8_t* call = at + 8; call <= at + 10 && !s.copy; ++call) {
+                if (*call != 0xE8) continue;
+                const uint8_t* lea = nullptr;
+                if (memcmp(call + 5, kName, sizeof(kName)) == 0) lea = call + 5 + sizeof(kName) - 3;
+                else if (memcmp(call + 5, kHint, sizeof(kHint)) == 0) lea = call + 5 + sizeof(kHint) - 3;
+                if (!lea) continue;
+                int32_t rel = 0;
+                memcpy(&rel, lea + 3, 4);
+                const uint8_t* target = lea + 7 + rel;
+                if (target < game_rtti::g_data_b || target + sizeof(Copy) > game_rtti::g_data_e || (reinterpret_cast<uintptr_t>(target) & 7) != 0) continue;
+                s.copy = reinterpret_cast<Copy*>(const_cast<uint8_t*>(target));
+                ++copies;
+            }
+        }
+    }
+    if (copies) slog("names: the game's item list is found too, %d of its texts", copies);
+    else if (found) slog("names: the game's item list wasn't found, so an item in the hand keeps the game's own name");
 }
 
 void apply(Swap& s, bool want)
@@ -856,6 +896,34 @@ void apply(Swap& s, bool want)
     g_said = 2;
 }
 
+bool reads(const Copy* c, const char* text, size_t n)
+{
+    return text && c->size == n && memcmp(c->data, text, n) == 0;
+}
+
+void apply_copy(Swap& s, bool want)
+{
+    Copy* c = s.copy;
+    if (!c || !c->data || c->room > 4096 || c->size >= c->room) return;
+    size_t n = strlen(s.to);
+    bool ours = reads(c, s.to, n);
+    if (want) {
+        if (ours || c->room < n + 1) return;
+        bool known = reads(c, s.from, strlen(s.from)) || (s.older && reads(c, s.older, strlen(s.older))) || (s.swapped && reads(c, s.kept.c_str(), s.kept.size()));
+        if (!known) return;
+        s.copy_kept.assign(c->data, c->size);
+        memcpy(c->data, s.to, n + 1);
+        c->size = static_cast<uint32_t>(n);
+        s.copy_swapped = true;
+        return;
+    }
+    if (!s.copy_swapped) return;
+    s.copy_swapped = false;
+    if (!ours || c->room < s.copy_kept.size() + 1) return;
+    memcpy(c->data, s.copy_kept.c_str(), s.copy_kept.size() + 1);
+    c->size = static_cast<uint32_t>(s.copy_kept.size());
+}
+
 void tick()
 {
     if (!g_ready) return;
@@ -863,7 +931,10 @@ void tick()
     if (now - g_tick_ms < 500) return;
     g_tick_ms = now;
     bool want = g_items.load(std::memory_order_relaxed) && on_roadworks();
-    for (Swap& s : g_swaps) apply(s, want);
+    for (Swap& s : g_swaps) {
+        apply(s, want);
+        apply_copy(s, want);
+    }
 }
 
 }
@@ -1964,6 +2035,132 @@ void on_present(void* hdc, void*)
     renderer->draw(rect.right - rect.left, rect.bottom - rect.top, view);
 }
 
+namespace hidden_parts {
+
+using AddFn = void* (*)(void*, void*, uint8_t*);
+
+const char kAdd[] = "48 89 5C 24 10 48 89 6C 24 18 56 57 41 54 41 56 41 57 48 83 EC 20 49 8B F0 4C 8B FA 4C 8B F1 40 32 ED 45 33 E4 45 8B CC 44 8B 41 70";
+const uint8_t kLayout[] = {0x8B, 0x86, 0xB4, 0x02, 0x00, 0x00};
+constexpr size_t kBody = 0x140, kName = 0x288, kNameSize = 0x290, kFlags = 0x2B8;
+constexpr uint32_t kHidden = 0x20000000;
+const ULONGLONG kFreshMs = 3000;
+const char kServer[] = "roadwork";
+
+AddFn g_add = nullptr;
+SRWLOCK g_names_lock = SRWLOCK_INIT;
+std::vector<std::string> g_names;
+bool g_session = false, g_read = false, g_said = false;
+ULONGLONG g_read_ms = 0;
+
+char small(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
+
+void stems(const std::wstring& folder, const wchar_t* ending)
+{
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((folder + L"\\*" + ending).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring file = fd.cFileName;
+        size_t dot = file.find_last_of(L'.');
+        if (dot == std::wstring::npos || dot == 0 || dot > 120) continue;
+        std::string name;
+        for (size_t i = 0; i < dot; ++i) {
+            if (file[i] > 126 || file[i] < 32) {
+                name.clear();
+                break;
+            }
+            name.push_back(small(static_cast<char>(file[i])));
+        }
+        if (!name.empty()) g_names.push_back(name);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+void refresh()
+{
+    ULONGLONG now = GetTickCount64();
+    if (g_read && now - g_read_ms < kFreshMs) return;
+    g_read = true;
+    g_read_ms = now;
+    g_names.clear();
+    g_session = false;
+    if (g_stormworks_data.empty()) return;
+    std::wstring base = g_stormworks_data + L"\\working\\mods_temp";
+    WIN32_FIND_DATAW dir{};
+    HANDLE h = FindFirstFileW((base + L"\\*").c_str(), &dir);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(dir.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || dir.cFileName[0] == L'.') continue;
+        std::wstring folder = base + L"\\" + dir.cFileName;
+        std::vector<uint8_t> about;
+        if (minimap::read_file(folder + L"\\mod.xml", about) && about.size() < (1u << 20)) {
+            for (uint8_t& c : about) c = static_cast<uint8_t>(small(static_cast<char>(c)));
+            const size_t n = sizeof(kServer) - 1;
+            for (size_t i = 0; i + n <= about.size() && !g_session; ++i) g_session = memcmp(about.data() + i, kServer, n) == 0;
+        }
+        stems(folder + L"\\data\\components", L".bin");
+        stems(folder + L"\\data\\definitions", L".xml");
+    } while (FindNextFileW(h, &dir));
+    FindClose(h);
+    std::sort(g_names.begin(), g_names.end());
+}
+
+bool read_part(const uint8_t* part, char* name, size_t room, uint32_t* flags)
+{
+    __try {
+        memcpy(flags, part + kFlags, 4);
+        if (!(*flags & kHidden)) return false;
+        const char* data = nullptr;
+        uint32_t size = 0;
+        memcpy(&data, part + kName, sizeof(data));
+        memcpy(&size, part + kNameSize, 4);
+        if (!data || size == 0 || size >= room) return false;
+        for (uint32_t i = 0; i < size; ++i) name[i] = small(data[i]);
+        name[size] = 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ours(const char* name)
+{
+    Lock lock(g_names_lock);
+    refresh();
+    return g_session && std::binary_search(g_names.begin(), g_names.end(), std::string(name));
+}
+
+void* add_hook(void* list, void* ctx, uint8_t* part)
+{
+    char name[128];
+    uint32_t flags = 0;
+    if (part && read_part(part, name, sizeof(name), &flags) && ours(name)) {
+        if (!g_said) slog("parts: the hidden parts of the Roadworks servers are kept out of the inventory");
+        g_said = true;
+        return nullptr;
+    }
+    return g_add(list, ctx, part);
+}
+
+void setup(const uint8_t* begin, const uint8_t* end)
+{
+    const uint8_t* add = find_once(begin, end, kAdd);
+    bool known = false;
+    for (const uint8_t* at = add; add && at + kBody < end && at < add + kBody && !known; ++at) known = memcmp(at, kLayout, sizeof(kLayout)) == 0;
+    if (!known) {
+        slog("parts: the game's inventory list code wasn't found, so hidden parts are left to the game and other mods");
+        return;
+    }
+    if (!g_api->hook(g_mod, const_cast<uint8_t*>(add), reinterpret_cast<void*>(&add_hook), reinterpret_cast<void**>(&g_add), "inventory part") || !g_add) {
+        slog("parts: the game's inventory list code could not be reached, so hidden parts are left to the game and other mods");
+        return;
+    }
+    slog("parts: hidden parts of the Roadworks servers stay out of the inventory, also with a mod that shows hidden parts");
+}
+
+}
+
 }
 
 #ifdef ROADWORKS_CLIENT_TEST
@@ -2032,6 +2229,7 @@ extern "C" __declspec(dllexport) int swml_mod_init(const swml_api* api, swml_mod
     bool have_clock = code && clock_option::setup(end);
     if (code) native_dropdown::setup(begin, end);
     if (code) item_icon::setup(begin, end);
+    if (code) hidden_parts::setup(begin, end);
     settings_row::setup();
     if (have_map) waypoints::setup();
     if (have_map) hello::setup();

@@ -336,6 +336,13 @@ static void* slot_stub(void*, void*, uint32_t slot, const HeldItem* item)
     return nullptr;
 }
 
+static int g_parts_added = 0;
+static void* part_stub(void*, void*, uint8_t*)
+{
+    ++g_parts_added;
+    return nullptr;
+}
+
 static int api_hook(swml_mod*, void* target, void* detour, void** original, const char* what)
 {
     printf("  [host] hook asked: %s at game+0x%llx\n", what, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target) - g_game));
@@ -350,6 +357,7 @@ static int api_hook(swml_mod*, void* target, void* detour, void** original, cons
     else if (name == "game update") *original = reinterpret_cast<void*>(&game_update_stub);
     else if (name == "item icon") *original = reinterpret_cast<void*>(&icon_stub);
     else if (name == "inventory slot") *original = reinterpret_cast<void*>(&slot_stub);
+    else if (name == "inventory part") *original = reinterpret_cast<void*>(&part_stub);
     else return 0;
     return 1;
 }
@@ -829,6 +837,33 @@ int wmain(int argc, wchar_t** argv)
             c.text->size = static_cast<uint32_t>(strlen(c.from));
             c.text->room = c.text->size + 1;
         }
+        struct GameCopy {
+            char* data;
+            uint32_t size;
+            uint32_t room;
+        };
+        struct Listed {
+            const char* from;
+            const char* to;
+            size_t at;
+            char buffer[64];
+            GameCopy* copy;
+        };
+        Listed listed[3] = {{"C4 Explosive", "Traffic Cone", 0xDCB768, "", nullptr},
+                            {"Dog Whistle", "Knife", 0xDCD818, "", nullptr},
+                            {"[$[action_equipment_use]] Use whistle", "[$[action_equipment_use]] Use knife", 0xDCD838, "", nullptr}};
+        for (Listed& l : listed) {
+            l.copy = reinterpret_cast<GameCopy*>(image + l.at);
+            DWORD old = 0;
+            if (!VirtualProtect(l.copy, 16, PAGE_READWRITE, &old) && !VirtualProtect(l.copy, 16, PAGE_WRITECOPY, &old)) {
+                placed = false;
+                break;
+            }
+            strcpy_s(l.buffer, l.from);
+            l.copy->data = l.buffer;
+            l.copy->size = static_cast<uint32_t>(strlen(l.from));
+            l.copy->room = 64;
+        }
         std::vector<uint8_t> blank(0x1100, 0);
         auto all = [&](bool ours, int skip) {
             bool ok = true;
@@ -839,33 +874,107 @@ int wmain(int argc, wchar_t** argv)
             }
             return ok;
         };
-        bool swapped = false, back = false, small_kept = false, back_again = false;
+        auto list = [&](bool ours) {
+            bool ok = true;
+            for (Listed& l : listed) {
+                const char* want = ours ? l.to : l.from;
+                ok = ok && strcmp(l.buffer, want) == 0 && l.copy->size == strlen(want);
+            }
+            return ok;
+        };
+        bool swapped = false, back = false, small_kept = false, back_again = false, list_swapped = false, list_back = false, list_kept = false;
         if (placed) {
             on_roadworks(1);
             hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
             swapped = all(true, -1);
+            list_swapped = list(true);
             Sleep(600);
             on_roadworks(0);
             hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
             back = all(false, -1);
+            list_back = list(false);
             strcpy_s(cases[1].buffer, "Dog");
             cases[1].text->size = 3, cases[1].text->room = 4;
+            strcpy_s(listed[1].buffer, "Cat Flute");
+            listed[1].copy->size = 9;
             Sleep(600);
             on_roadworks(1);
             hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
             small_kept = all(true, 1) && strcmp(cases[1].buffer, "Dog") == 0 && cases[1].text->size == 3;
+            list_kept = strcmp(listed[1].buffer, "Cat Flute") == 0 && listed[1].copy->size == 9 && strcmp(listed[0].buffer, "Traffic Cone") == 0;
             Sleep(600);
             on_roadworks(0);
             hook(blank.data(), nullptr, nullptr, nullptr, nullptr);
             back_again = all(false, 1) && strcmp(cases[1].buffer, "Dog") == 0;
             on_roadworks(-1);
         }
-        bool ok_names = placed && swapped && back && small_kept && back_again;
+        bool ok_names = placed && swapped && back && small_kept && back_again && list_swapped && list_back && list_kept;
         printf("names: on a Roadworks server the game's texts read %s, %s, %s: %s; off it they are the game's own again: %s; a text with too little room is left "
                "alone: %s\n",
                cases[0].to, cases[1].to, cases[3].to, swapped ? "yes" : "NO", back && back_again ? "yes" : "NO", small_kept ? "yes" : "NO");
+        printf("names: the game's item list reads the same on a Roadworks server: %s; off it it is the game's own again: %s; a text the mod does not know is left "
+               "alone: %s\n",
+               list_swapped ? "yes" : "NO", list_back ? "yes" : "NO", list_kept ? "yes" : "NO");
         if (!ok_names) ++failures;
         hook(state.data(), nullptr, nullptr, nullptr, nullptr);
+    }
+
+    {
+        auto add = reinterpret_cast<void* (*)(void*, void*, uint8_t*)>(find("inventory part", 0x6767E0));
+        wchar_t appdata[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+        std::wstring mod = std::wstring(appdata) + L"\\Stormworks\\working\\mods_temp\\9";
+        auto write = [](const std::wstring& path, const char* text) {
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return false;
+            fputs(text, f);
+            fclose(f);
+            return true;
+        };
+        CreateDirectoryW(mod.c_str(), nullptr);
+        CreateDirectoryW((mod + L"\\data").c_str(), nullptr);
+        CreateDirectoryW((mod + L"\\data\\components").c_str(), nullptr);
+        CreateDirectoryW((mod + L"\\data\\definitions").c_str(), nullptr);
+        bool made = write(mod + L"\\data\\components\\Test_Gate.bin", "x") && write(mod + L"\\data\\definitions\\test_gun.xml", "x");
+        std::vector<uint8_t> part(0x2E10, 0);
+        char name[64] = "";
+        auto asks = [&](const char* file, uint32_t flags) {
+            strcpy_s(name, file);
+            const char* data = name;
+            uint32_t size = static_cast<uint32_t>(strlen(file));
+            memcpy(part.data() + 0x288, &data, sizeof(data));
+            memcpy(part.data() + 0x290, &size, 4);
+            memcpy(part.data() + 0x2B8, &flags, 4);
+            int before = g_parts_added;
+            add(nullptr, nullptr, part.data());
+            return g_parts_added - before;
+        };
+        bool ok_parts = add != nullptr && made;
+        int other = -1, gate = -1, gun = -1, shown = -1, stock = -1, after = -1;
+        if (ok_parts) {
+            write(mod + L"\\mod.xml", "<mod name=\"Some Server\" author=\"x\"/>");
+            other = asks("test_gate", 0x20000000);
+            Sleep(3200);
+            write(mod + L"\\mod.xml", "<mod name=\"Parts\" author=\"x\" desc=\"Roadworks parts\"/>");
+            gate = asks("test_gate", 0x20002000);
+            gun = asks("test_gun", 0x20000000);
+            shown = asks("test_gate", 0x2000);
+            stock = asks("gun_l", 0x20000000);
+            DeleteFileW((mod + L"\\mod.xml").c_str());
+            DeleteFileW((mod + L"\\data\\components\\Test_Gate.bin").c_str());
+            DeleteFileW((mod + L"\\data\\definitions\\test_gun.xml").c_str());
+            Sleep(3200);
+            after = asks("test_gate", 0x20000000);
+        }
+        RemoveDirectoryW((mod + L"\\data\\components").c_str());
+        RemoveDirectoryW((mod + L"\\data\\definitions").c_str());
+        RemoveDirectoryW((mod + L"\\data").c_str());
+        RemoveDirectoryW(mod.c_str());
+        ok_parts = ok_parts && other == 1 && gate == 0 && gun == 0 && shown == 1 && stock == 1 && after == 1;
+        printf("parts: a hidden part of a Roadworks mod is kept out of the inventory list (%d and %d added), one that is not hidden is listed (%d), a hidden part of "
+               "the game itself is left to the game (%d), and so is all of another server's mod (%d) and all once the mod is gone (%d): %s\n",
+               gate, gun, shown, stock, other, after, ok_parts ? "yes" : "NO");
+        if (!ok_parts) ++failures;
     }
 
     {
@@ -1127,7 +1236,8 @@ int wmain(int argc, wchar_t** argv)
             std::vector<uint8_t> items_now = texels(items, 0), map_now = texels(map, 0), items_small = texels(items, 2);
             auto alpha = [](const std::vector<uint8_t>& px, int side, int x, int y) { return static_cast<int>(px[(static_cast<size_t>(y) * side + x) * 4 + 3]); };
             bool knife = alpha(items_now, 1024, 292 + 32, 292 + 32) > 200 && alpha(items_now, 1024, 292 + 4, 292 + 4) < 30 && alpha(items_now, 1024, 292 + 55, 292 + 55) < 30;
-            bool cone = alpha(items_now, 1024, 580 + 32, 148 + 45) > 200 && alpha(items_now, 1024, 580 + 32, 148 + 24) < 60 && alpha(items_now, 1024, 580 + 5, 148 + 10) < 30;
+            bool cone = alpha(items_now, 1024, 580 + 32, 148 + 19) > 200 && alpha(items_now, 1024, 580 + 32, 148 + 40) < 60 && alpha(items_now, 1024, 580 + 5, 148 + 54) < 30 &&
+                        alpha(items_now, 1024, 580 + 12, 148 + 10) > 200 && alpha(items_now, 1024, 580 + 12, 148 + 54) < 30;
             bool wheat = alpha(items_now, 1024, 220 + 31, 220 + 31) > 200 && alpha(items_now, 1024, 220 + 3, 220 + 3) < 30 && alpha(items_now, 1024, 220 + 60, 220 + 60) < 30;
             bool small = alpha(items_small, 256, (292 + 32) / 4, (292 + 32) / 4) > 150 && alpha(items_small, 256, (292 + 6) / 4, (292 + 6) / 4) < 60;
             auto outside = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, std::initializer_list<int> boxes) {

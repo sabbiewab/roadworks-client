@@ -10,6 +10,7 @@ What it does
 - Zooms out the faster you go.
 - Hides the clock.
 - Gives the knife, wheat and the traffic cone their own names and icons.
+- Keeps the servers' hidden parts out of your inventory.
 - Makes your game as cold or warm as the server's season.
 
 Settings

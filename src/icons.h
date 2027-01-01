@@ -63,7 +63,7 @@ inline int cover(Shape shape, int px, int py, int w, int h)
     int hit = 0;
     for (int j = 0; j < 4; ++j)
         for (int i = 0; i < 4; ++i)
-            if (shape((px + (i + 0.5) / 4.0) * 64.0 / w, (py + (j + 0.5) / 4.0) * 64.0 / h)) ++hit;
+            if (shape((px + (i + 0.5) / 4.0) * 64.0 / w, 64.0 - (py + (j + 0.5) / 4.0) * 64.0 / h)) ++hit;
     return hit * 255 / 16;
 }
 

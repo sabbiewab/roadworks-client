@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.10
+
+- Fixed: the knife and the traffic cone kept their old names in your hand and when picking them up.
+- Fixed: the knife and traffic cone icons were upside down.
+- The servers' hidden parts stay out of your inventory, also with a mod that shows hidden parts.
+
 ## 0.4.9
 
 - The minimap zooms out the faster you go.
