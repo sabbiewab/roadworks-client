@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.33
+
+- The 6 pack icon looks like the 6 pack: cans under a card top, no handle.
+
 ## 0.4.32
 
 - The 6 pack of beer shows its six cans as smaller dots on one line in the hotbar.

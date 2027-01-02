@@ -1802,7 +1802,7 @@ int wmain(int argc, wchar_t** argv)
             for (int i = 0; i < 3; ++i) g_present(window.dc, nullptr);
             std::vector<uint8_t> items_more = texels(items, 0);
             picture(items_more, 1024, 72, 72, 648, 364, L"icons_more.bmp");
-            bool more = alpha(items_more, 1024, 76 + 32, 76 + 14) > 200 && alpha(items_more, 1024, 76 + 32, 76 + 49) < 30 && alpha(items_more, 1024, 508 + 32, 148 + 9) > 200 && alpha(items_more, 1024, 508 + 32, 148 + 39) < 30 &&
+            bool more = alpha(items_more, 1024, 76 + 32, 76 + 49) > 200 && alpha(items_more, 1024, 76 + 32, 76 + 25) > 200 && alpha(items_more, 1024, 76 + 32, 76 + 33) < 60 && alpha(items_more, 1024, 76 + 32, 76 + 60) < 30 && alpha(items_more, 1024, 508 + 32, 148 + 9) > 200 && alpha(items_more, 1024, 508 + 32, 148 + 39) < 30 &&
                         outside(items_before, items_more, {292, 292, 580, 148, 220, 220, 508, 220, 76, 76, 508, 148}) == 0;
             g_has_pack = g_has_meter = false;
             printf("icons: the 6 pack and the breathalyzer have their own where the server has them: %s\n", more ? "yes" : "NO");

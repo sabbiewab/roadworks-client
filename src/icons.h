@@ -74,13 +74,12 @@ inline bool beer(double x, double y)
 inline bool pack(double x, double y)
 {
     double side = std::fabs(x - 32.0);
-    if (y >= 4.0 && y <= 22.0 && side <= 19.0) return y <= 9.0 || side >= 14.0;
-    if (y >= 41.5 && y <= 60.0) return side <= 29.0;
-    if (y < 17.5 || y > 39.0) return false;
+    if (y >= 9.0 && y <= 20.0) return side <= 26.0 + (y - 9.0) * 0.3;
+    if (x < 3.0 || x > 61.0 || y < 22.5 || y > 57.0) return false;
     double can = std::fabs(std::fmod(x - 3.0, 19.6667) - 9.3333);
-    if (x < 3.0 || x > 61.0) return false;
-    if (y < 20.5) return can <= 5.5;
-    return can <= 8.3 && y >= 22.5;
+    if (y > 53.0) return can <= 8.3 - (y - 53.0) * 0.7;
+    if ((y >= 28.5 && y <= 31.0) || (y >= 45.5 && y <= 48.0)) return false;
+    return can <= 8.3;
 }
 
 inline bool meter(double x, double y)
